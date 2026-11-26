@@ -1,5 +1,6 @@
 // Configured endpoints at run time: the source's value reaches the sink
-// (through a connect_up) on bind, and each push calls the listener.
+// (through a connect_up) on bind, and each push calls the listener. A
+// listener added after elaboration is FW-E-CONN-PHASE and not attached.
 `include "fw_hdl_macros.svh"
 
 package cfg_ep_runtime_pkg;
@@ -75,6 +76,9 @@ module cfg_ep_runtime;
         $display("R bind %0d %0d %0d", n, t.w.x.e.cfg.baud, t.w.x.n);
         t.d.p.set('{baud: 19200, stop_bits: 2});
         $display("R set %0d %0d %0d", t.w.x.e.cfg.baud, t.w.x.n, t.d.p.get().baud);
+        t.w.x.e.add_listener(t.w.x);
+        t.d.p.set('{baud: 4800, stop_bits: 1});
+        $display("R late %0d", t.w.x.n);
         foreach (__fw_rt::diags[i]) $display("D %s %s", __fw_rt::diags[i].id, __fw_rt::diags[i].path);
         $finish;
     end

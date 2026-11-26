@@ -99,7 +99,7 @@ package rv_b2b_pkg;
             s.p.connect(xi.t);
             xi.pins.connect(xt.pins);
             xt.p.connect(k.e);
-            m.p.connect(xi.pins);
+            m.pins.connect(xi.pins);
         endfunction
     endclass
 endpackage

@@ -11,6 +11,9 @@
 typedef class __fw_rt;
 typedef class __fw_rt_dom;
 typedef class __fw_rt_proto;
+typedef class __fw_rt_conv;
+typedef class __fw_rt_xm;
+typedef class __fw_rt_netlist;
 typedef class __fw_rt_api;
 typedef class __fw_rt_cfg;
 typedef class __fw_rt_held_base;
@@ -19,11 +22,13 @@ typedef class __fw_rt_val;
 typedef class __fw_rt_cell;
 typedef class __fw_rt_procs;
 typedef class __fw_rt_kern;
+typedef class __fw_rt_xq;
+typedef class __fw_rt_xing;
 
 typedef enum int {
     __FW_K_COMPONENT, __FW_K_SIGNAL, __FW_K_PORT,
     __FW_K_BUNDLE, __FW_K_MIRROR, __FW_K_MONITOR, __FW_K_DOMAIN, __FW_K_API,
-    __FW_K_CFGP, __FW_K_CFGC
+    __FW_K_CFGP, __FW_K_CFGC, __FW_K_XING
 } __fw_rt_kind_e;
 
 typedef enum int { __FW_D_NONE, __FW_D_IN, __FW_D_OUT, __FW_D_INOUT } __fw_rt_dir_e;
@@ -32,18 +37,61 @@ typedef enum int {
     __FW_P_PRE, __FW_P_BUILD, __FW_P_CONNECT, __FW_P_RESOLVE, __FW_P_DONE
 } __fw_rt_phase_e;
 
+// Whether another object has this object's value or bundle type. The
+// typed create body (fw_signal #(T), fw_bundle #(B), ...) attaches the
+// check for its own type, which is done by $cast: no type is looked up.
+virtual class __fw_rt_tchk;
+    pure virtual function bit same(fw_object o);
+endclass
+
+class __fw_rt_tchk_t #(type C = fw_object) extends __fw_rt_tchk;
+    static function __fw_rt_tchk get();
+        static __fw_rt_tchk_t #(C) inst;
+        if (inst == null) inst = new;
+        return inst;
+    endfunction
+    virtual function bit same(fw_object o);
+        C c;
+        return $cast(c, o);
+    endfunction
+endclass
+
 // Endpoint roles within a scope (connections.md).
 localparam int __FW_R_SRC   = 1;
 localparam int __FW_R_SNK   = 2;
 localparam int __FW_R_INOUT = 4;
 localparam int __FW_R_SIG   = 8;
 
+// A value held with its type: a component's params after one source, a
+// domain's params, a pin attribute, an extern parameter value. Elaboration
+// reads the typed value; the netlist writer (fw_rt_netlist.svh) gets its text
+// from acc, matching the holder's type.
+virtual class __fw_rt_held_base;
+    pure virtual function bit same(__fw_rt_held_base o);
+endclass
+
+class __fw_rt_held #(type T = int) extends __fw_rt_held_base;
+    T v;
+    static function __fw_rt_held #(T) of(T v);
+        __fw_rt_held #(T) h = new;
+        h.v = v;
+        return h;
+    endfunction
+    // Whether o holds an equal value of the same type.
+    virtual function bit same(__fw_rt_held_base o);
+        __fw_rt_held #(T) x;
+        return o != null && $cast(x, o) && x.v == v;
+    endfunction
+endclass
+
 // The runtime's record of one structural object.
 class __fw_rt_obj implements fw_impl_if;
     string          name;
     string          path;
     __fw_rt_kind_e  kind;
-    string          tname;          // canonical type spelling
+    string          tname;          // its type's display text (messages)
+    __fw_rt_name    nm;             // its type's name holder (netlist)
+    __fw_rt_tchk    tchk;           // signals and bundles: their type check
     __fw_rt_dir_e   dir;            // declared direction (ports)
     int             width;
     int             seq;            // creation order
@@ -51,30 +99,30 @@ class __fw_rt_obj implements fw_impl_if;
     __fw_rt_obj     children[$];    // creation order
     fw_object       h;
     bit             detached;       // not in the tree (after an error)
+    __fw_rt_conv    conv;           // a transactor or abstractor: its class's record
+    __fw_rt_xq      xq;             // a task-sync crossing: its typed state
 
     // Components with params of their own.
     bit             has_params;
-    string          ptype;          // raw $typename of params_t
-    __fw_rt_field   pfields[$];     // value before init
-    string          psrc[string];   // field -> source
-    string          params_json = "{}";
-    string          src_json = "{}";
-    string          ext_json;       // externs: the "extern" record
+    __fw_rt_held_base psnap[$];     // the value after each source that ran
+    string          psrc_of[$];     //   and that source (default, creator, ...)
+    __fw_rt_xm      xmap;           // externs: the extern map, and the parts
+    string          ext_head;       //   of the "extern" record made when the map
+    string          ext_mid;        //   was checked (the rest at report time)
 
     // Domains (domains.md). Keys of the per-object tables are
     // "<kind name>/<association name>".
     __fw_rt_obj     assoc[string];  // associations set on this object
     bit             aread[string];  // named associations read by get
     string          pnames[string]; // components: port_name()
-    string          provs[string];  // components: provides(), params JSON
+    __fw_rt_held_base provh[string]; // components: provides(), typed
     fw_domain_kind_type dkind;      // a domain: its kind
     __fw_rt_held_base   dheld;      // a domain: its params, typed
     __fw_rt_obj     dfrom[$];       // a domain: its sources
     __fw_rt_obj     dclock;         // a reset domain: its clock
-    __fw_rt_field   dfields[$];     // a domain: its params, as JSON fields
-    string          dparams_json = "{}";
     string          drv_keys[$];    // a domain: its drivers' sort keys
-    string          drv_json[$];    //   and their JSON, in call order
+    string          drv_pre[$];     //   and their JSON before "attr", in call order
+    __fw_rt_held_base drv_attr[$];  //   and their attributes, typed
     bit             realized;       // a domain: a pin or driver uses it
     __fw_rt_obj     dsig;           // a domain: its driver signal, if any
     bit             dlow;           //   and the driver's active_low
@@ -88,6 +136,7 @@ class __fw_rt_obj implements fw_impl_if;
 
     // API endpoints and sockets (protocols.md).
     string          aproto;         // a socket or bundle instance: its protocol's name
+    fw_protocol_type aph;           //   and its handle
     bit             aout;           // a bare port or a socket (has an OUT side)
     bit             asock;          // a socket
     bit             amust;          // has a port side that must be bound
@@ -146,6 +195,7 @@ class __fw_rt_obj implements fw_impl_if;
             __FW_K_API:       return "api_endpoint";
             __FW_K_CFGP:      return "cfg_src";
             __FW_K_CFGC:      return "cfg_sink";
+            __FW_K_XING:      return "crossing";
             default:          return "domain";
         endcase
     endfunction
@@ -158,25 +208,10 @@ class __fw_rt_obj implements fw_impl_if;
         endcase
     endfunction
 
-    function string json();
-        string r = $sformatf("{\"path\": %s, \"kind\": \"%s\"", __fw_rt_str::jstr(path), kind_s());
-        r = {r, ", \"type\": ", __fw_rt_str::jstr(tname)};
-        if (kind == __FW_K_DOMAIN) r = {r, ", \"params\": ", dparams_json};
-        if (kind == __FW_K_PORT) r = {r, ", \"dir\": \"", dir_s(), "\""};
-        if (aproto != "") r = {r, ", \"protocol\": ", __fw_rt_str::jstr(aproto)};
-        if (aproto != "" && is_bundle())
-            r = {r, ", \"role\": \"", kind == __FW_K_MIRROR ? "target" : kind == __FW_K_MONITOR ? "monitor" : "initiator", "\""};
-        if (is_signal()) r = {r, $sformatf(", \"width\": %0d", width)};
-        if (kind == __FW_K_COMPONENT) begin
-            r = {r, ", \"params\": ", params_json, ", \"param_src\": ", src_json};
-            if (ext_json != "") r = {r, ", \"extern\": ", ext_json};
-        end
-        return {r, __fw_rt_dom::json(this), "}"};
-    endfunction
 endclass
 
 // Reaches fw_object::__fw_impl for the runtime. Never instantiated.
-virtual class __fw_rt_acc extends fw_object;
+virtual class __fw_rt_impl_of extends fw_object;
     static function __fw_rt_obj get(fw_object h);
         __fw_rt_obj o;
         if (h == null || h.__fw_impl == null) return null;
@@ -199,7 +234,6 @@ endclass
 virtual class __fw_rt_ov;
     __fw_rt_obj scope;      // null: global
     string      glob;
-    string      ptype;
     int         seq;
     bit         matched;
 endclass
@@ -234,34 +268,31 @@ class __fw_rt_xm_ent;
     string       ren[string];  // member path -> pin part
 endclass
 
-// A module parameter value made by fw_value::of or fw_type::get, already
-// spelled for the netlist (extern.params: its type and its value). The
-// spelling is computed where T is known; xm_param reads it through this
-// interface.
+// A module parameter value made by fw_value::of or fw_type::get, held
+// typed. Its netlist text (extern.params: type and value) is made where T
+// is known, through acc, and only when the netlist is written.
 interface class __fw_rt_parg_if;
-    pure virtual function string __fw_ty();
-    pure virtual function string __fw_val();
+    // A value (fw_value: its type's name and the value, held) or a type
+    // (fw_type: the type's name).
+    pure virtual function bit __fw_is_type();
+    pure virtual function __fw_rt_name __fw_nm();
+    pure virtual function __fw_rt_held_base __fw_held();
 endclass
 
 // What fw_value #(T)::of returns.
 class __fw_rt_value #(type T = int) extends fw_value #(T) implements __fw_rt_parg_if;
-    string ty;
-    string val;
-    virtual function string __fw_ty(); return ty; endfunction
-    virtual function string __fw_val(); return val; endfunction
+    __fw_rt_name     nm;
+    __fw_rt_held #(T) v;
+    virtual function bit __fw_is_type(); return 0; endfunction
+    virtual function __fw_rt_name __fw_nm(); return nm; endfunction
+    virtual function __fw_rt_held_base __fw_held(); return v; endfunction
 endclass
 
 // What fw_type #(T)::get returns (one per T).
 class __fw_rt_type #(type T = int) extends fw_type #(T) implements __fw_rt_parg_if;
-    string val;
-    virtual function string __fw_ty(); return "type"; endfunction
-    virtual function string __fw_val(); return val; endfunction
-endclass
-
-// A class whose $typename shows the layout of a packed struct T: Verilator
-// spells a struct value parameter as "'{4'h0,'{..},32'sh0}", one sized
-// literal (width, signedness) per member, MSB first in declaration order.
-class __fw_rt_shape #(type T = int, T V = T'(0));
+    virtual function bit __fw_is_type(); return 1; endfunction
+    virtual function __fw_rt_name __fw_nm(); return __fw_rt_name_of #(T)::make($typename(T)); endfunction
+    virtual function __fw_rt_held_base __fw_held(); return null; endfunction
 endclass
 
 // A domain pin of an extern map: pin() or pin_out() of fw_domain.
@@ -270,15 +301,14 @@ class __fw_rt_dpin;
     string       kname;
     __fw_rt_obj  dom;          // null: resolved to none
     bit          out;
-    string       attr;         // JSON
+    __fw_rt_held_base attr;    // the pin attribute, typed
 endclass
 
 // The extern map being filled.
 class __fw_rt_xm;
     __fw_rt_obj     comp;
     string          pnames[$];
-    string          ptypes[string];
-    string          pvals[string];
+    __fw_rt_parg_if pargs[string];  // parameter values, typed
     __fw_rt_xm_ent  ents[$];
     string          ties[$];
     string          tie_vals[string];
@@ -295,16 +325,12 @@ endclass
 // Resolves a component's params value; called from the params macros, in the
 // constructor of the class that declares params_t.
 class __fw_rt_params #(type P = int);
+    static __fw_rt_obj comps[$];    // components with params of type P, in creation order
 
-    static function void diff(__fw_rt_obj o, __fw_rt_field a[$], __fw_rt_field b[$], string src);
-        foreach (b[i])
-            if (i < a.size() && a[i].json != b[i].json) o.psrc[b[i].name] = src;
-    endfunction
-
-    static function void parse(string text, ref __fw_rt_field out[$]);
-        __fw_rt_pj pj = new;
-        pj.ctors = __fw_rt::ctors;
-        pj.fields(text, out);
+    // Keeps the value after a source, typed (reported later, through acc).
+    static function void snap(__fw_rt_obj o, P v, string src);
+        o.psnap.push_back(__fw_rt_held #(P)::of(v));
+        o.psrc_of.push_back(src);
     endfunction
 
     static function bit ov_before(__fw_rt_ov a, __fw_rt_ov b);
@@ -319,7 +345,6 @@ class __fw_rt_params #(type P = int);
     static function P resolve(P dflt);
         __fw_rt_obj o = __fw_rt::pending();
         P p = dflt;
-        __fw_rt_field f0[$], f1[$];
         __fw_rt_ov_t #(P) ovs[$];
         if (o == null) begin
             __fw_rt::diag("FW-E-ELAB-NEW", __fw_rt::cur_path(), "component constructed without the factory");
@@ -327,10 +352,9 @@ class __fw_rt_params #(type P = int);
         end
         if (__fw_rt_box #(P)::q.size() > 0) p = __fw_rt_box #(P)::q[$];
         o.has_params = 1;
-        o.ptype = $typename(P);
-        parse($sformatf("%p", dflt), f0);
-        parse($sformatf("%p", p), f1);
-        diff(o, f0, f1, "creator");
+        if (!o.detached) comps.push_back(o);
+        snap(o, dflt, "default");
+        snap(o, p, "creator");
         if (!o.detached) begin
             foreach (__fw_rt_ov_t #(P)::q[i])
                 if (__fw_rt::ov_matches(__fw_rt_ov_t #(P)::q[i], o.path))
@@ -343,36 +367,18 @@ class __fw_rt_params #(type P = int);
                 end
             foreach (ovs[i]) begin
                 ovs[i].matched = 1;
-                f0 = f1;
                 p = ovs[i].apply(p);
-                parse($sformatf("%p", p), f1);
-                diff(o, f0, f1, ovs[i].scope == null ? "global" : "override");
+                snap(o, p, ovs[i].scope == null ? "global" : "override");
             end
         end
-        o.pfields = f1;
         return p;
     endfunction
 
-    // Source 5, the init function, has run: record the value.
+    // Source 5, the init function, has run: keep the value.
     static function void finish(P p);
         __fw_rt_obj o = __fw_rt::pending();
-        __fw_rt_field f[$];
-        string pj = "{", sj = "{";
-        bit first = 1;
         if (o == null) return;
-        parse($sformatf("%p", p), f);
-        diff(o, o.pfields, f, "init");
-        foreach (f[i]) begin
-            if (i) pj = {pj, ", "};
-            pj = {pj, __fw_rt_str::jstr(f[i].name), ": ", f[i].json};
-            if (o.psrc.exists(f[i].name)) begin
-                if (!first) sj = {sj, ", "};
-                sj = {sj, __fw_rt_str::jstr(f[i].name), ": \"", o.psrc[f[i].name], "\""};
-                first = 0;
-            end
-        end
-        o.params_json = {pj, "}"};
-        o.src_json = {sj, "}"};
+        snap(o, p, "init");
     endfunction
 
 endclass
@@ -388,7 +394,6 @@ class __fw_rt;
     static __fw_rt_diag    diags[$];
     static __fw_rt_conn    conns[$];
     static __fw_rt_ov      ovs[$];
-    static string          ctors[string]; // %p handle name -> realization type
     static __fw_rt_xm      xm;
 
     static function void diag(string id, string path, string msg);
@@ -410,25 +415,16 @@ class __fw_rt;
         return ctx[$];
     endfunction
 
-    static function void reg_ctor(string p, string raw);
-        // p is "'{h:<handle name>}"
-        int i = 0;
-        string n;
-        while (i < p.len() && p[i] != ":") i++;
-        n = p.substr(i + 1, p.len() - 2);
-        ctors[n] = __fw_rt_str::tn(raw);
-    endfunction
-
     // The runtime record of h. A component under construction has no record
     // in its handle yet: the record of the innermost pending creation is
     // attached on first use.
     static function __fw_rt_obj impl(fw_object h);
-        __fw_rt_obj o = __fw_rt_acc::get(h);
+        __fw_rt_obj o = __fw_rt_impl_of::get(h);
         if (o != null || h == null) return o;
         if (ctx.size() > 0 && ctx[$].h == null) begin
             o = ctx[$];
             o.h = h;
-            __fw_rt_acc::set(h, o);
+            __fw_rt_impl_of::set(h, o);
         end
         return o;
     endfunction
@@ -449,13 +445,18 @@ class __fw_rt;
     endfunction
 
     // A new record named name under parent. Detached after an error.
+    // nm is its type's name holder: display text here, acc's spelling in
+    // the netlist writer.
     static function __fw_rt_obj new_obj(string name, fw_object parent, __fw_rt_kind_e kind,
-                                        string raw_type, __fw_rt_dir_e dir, int width);
+                                        __fw_rt_name nm, __fw_rt_dir_e dir, int width,
+                                        __fw_rt_tchk tchk = null);
         __fw_rt_obj o = new;
         __fw_rt_obj p;
         o.name = name;
+        o.nm = nm;
         o.kind = kind;
-        o.tname = __fw_rt_str::tn(raw_type);
+        o.tname = nm == null ? "" : nm.display();
+        o.tchk = tchk;
         o.dir = dir;
         o.width = width;
         o.path = name;
@@ -506,13 +507,17 @@ class __fw_rt;
 
     static function void attach(fw_object h, __fw_rt_obj o);
         o.h = h;
-        __fw_rt_acc::set(h, o);
+        __fw_rt_impl_of::set(h, o);
     endfunction
 
     // `fw_component_utils: around the constructor.
-    static function void begin_comp(string name, fw_component parent, string raw_type);
+    static function void begin_comp(string name, fw_component parent, __fw_rt_name nm,
+                                    __fw_rt_conv conv);
+        __fw_rt_obj o;
         if (phase == __FW_P_PRE) phase = __FW_P_BUILD;
-        ctx.push_back(new_obj(name, parent, __FW_K_COMPONENT, raw_type, __FW_D_NONE, 0));
+        o = new_obj(name, parent, __FW_K_COMPONENT, nm, __FW_D_NONE, 0);
+        o.conv = conv;
+        ctx.push_back(o);
     endfunction
 
     static function void end_comp(fw_component c);
@@ -570,24 +575,28 @@ class __fw_rt;
         return glob_match(ov.glob, path.substr(pre.len(), path.len() - 1));
     endfunction
 
-    static function void add_ov(__fw_rt_ov ov, fw_component scope, string glob, string ptype);
+    // Records override ov; 0 after an error. The typed caller then checks
+    // it against the components already created with its params type
+    // (late()).
+    static function bit add_ov(__fw_rt_ov ov, fw_component scope, string glob);
         ov.glob = glob;
-        ov.ptype = ptype;
         ov.seq = ovs.size();
         if (scope != null) begin
             ov.scope = impl(scope);
             if (ov.scope == null) begin
                 diag("FW-E-ELAB-NEW", cur_path(), "override scope was not created by the factory");
-                return;
+                return 0;
             end
         end
         ovs.push_back(ov);
-        foreach (objs[i])
-            if (objs[i].kind == __FW_K_COMPONENT && objs[i].has_params && objs[i].ptype == ptype
-                    && ov_matches(ov, objs[i].path)) begin
-                ov.matched = 1;
-                diag("FW-E-PARAM-LATE", objs[i].path, {"override '", glob, "' registered after its target was created"});
-            end
+        return 1;
+    endfunction
+
+    // FW-E-PARAM-LATE when ov matches component o, already created.
+    static function void late(__fw_rt_ov ov, __fw_rt_obj o);
+        if (!ov_matches(ov, o.path)) return;
+        ov.matched = 1;
+        diag("FW-E-PARAM-LATE", o.path, {"override '", ov.glob, "' registered after its target was created"});
     endfunction
 
     // ---- connections ----
@@ -632,7 +641,11 @@ class __fw_rt;
             diag("FW-E-CONN-TYPE", a.path, {"cannot connect a ", a.kind_s(), " to a ", b.kind_s()});
             return;
         end
-        if (a.tname != b.tname) begin
+        // Each side's typed check, both ways: matching types (typedefs
+        // transparent). Stricter than 6.22.2 only for a packed struct or
+        // union against a vector of the same width; a 2-state simulator
+        // cannot tell 2- from 4-state at run time.
+        if (a.tchk == null || b.tchk == null || !a.tchk.same(hb) || !b.tchk.same(ha)) begin
             diag("FW-E-CONN-TYPE", a.path, {"type ", a.tname, " is not ", b.tname, " (", b.path, ")"});
             return;
         end
@@ -681,9 +694,8 @@ class __fw_rt;
                  {"parameter '", name, "': no value (use fw_value::of or fw_type::get)"});
             return;
         end
-        if (!xm.pvals.exists(name)) xm.pnames.push_back(name);
-        xm.ptypes[name] = a.__fw_ty();
-        xm.pvals[name] = a.__fw_val();
+        if (!xm.pargs.exists(name)) xm.pnames.push_back(name);
+        xm.pargs[name] = a;
     endfunction
 
     static function void xm_pin(string name, fw_signal_base s);
@@ -803,13 +815,8 @@ class __fw_rt;
             seen[pins[i]] = 1;
         end
         // the record
-        r = {"{\"module\": ", __fw_rt_str::jstr(x.extern_module()), ", \"params\": {"};
-        keys = xm.pnames;
-        keys.sort();
-        foreach (keys[i]) r = {r, i ? ", " : "", __fw_rt_str::jstr(keys[i]),
-                              ": {\"type\": ", __fw_rt_str::jstr(xm.ptypes[keys[i]]),
-                              ", \"value\": ", __fw_rt_str::jstr(xm.pvals[keys[i]]), "}"};
-        r = {r, "}, \"pins\": {"};
+        o.ext_head = {"{\"module\": ", __fw_rt_str::jstr(x.extern_module()), ", \"params\": {"};
+        r = "}, \"pins\": {";
         foreach (lv[i]) begin
             string rp = lv[i].rel(o);
             if (unused_rp.exists(rp)) continue;
@@ -833,8 +840,10 @@ class __fw_rt;
         keys.delete();
         foreach (unused_rp[k]) keys.push_back(k);   // an associative array iterates sorted
         foreach (keys[i]) r = {r, i ? ", " : "", __fw_rt_str::jstr(keys[i])};
-        o.ext_json = {r, "]", __fw_rt_dom::dpins_json(xm.dpins), "}"};
+        o.ext_mid = {r, "]"};
+        o.xmap = xm;
     endfunction
+
 
     // ---- resolution ----
 
@@ -974,23 +983,24 @@ class __fw_rt;
     // Elaborates the created top and ends the simulation: $finish, or $fatal
     // when elaboration reported an error. fw_elab #(T) calls it; so can a
     // non-parameterized wrapper (see fw_elab.sv).
-    static string nl_lines[string];    // the nets, kept for write_netlist()
+    static string nl_lines[string];    // the nets, kept for the netlist writer
 
     // With +fw_edges=<n>, runs the processes (__fw_rt_kern) after
     // elaboration and writes the netlist after the run.
+
+    // Elaborates top t; with +fw_edges, runs it. Writes the netlist when
+    // +fw_netlist=<path> is given, then finishes ($fatal on errors).
     static task main(fw_component t);
         int nerr = elaborate(t);
-        if ($test$plusargs("fw_edges")) begin
-            if (nerr == 0) __fw_rt_kern::run();
-            nerr = write_netlist();
-        end
+        if ($test$plusargs("fw_edges") && nerr == 0) __fw_rt_kern::run();
+        nerr = __fw_rt_netlist::write();
         if (nerr != 0) $fatal(1, "fw_elab: %0d error(s)", nerr);
         $display("fw_elab: ok");
         $finish;
     endtask
 
-    // Runs the phases on the created top, and writes the netlist when
-    // +fw_netlist=<path> is given. Returns the number of errors.
+    // Runs the phases on the created top. Returns the number of errors.
+    // The netlist is written by __fw_rt_netlist (main).
     static function int elaborate(fw_component t);
         string nl;
         string keys[$];
@@ -1027,60 +1037,21 @@ class __fw_rt;
         __fw_rt_api::check_cross();
         __fw_rt_dom::check();
         __fw_rt_api::check();
-        __fw_rt_proto::check_convs();
         __fw_rt_val::form_nets();
         __fw_rt_procs::discover();
+        __fw_rt_kern::check_edges();
         phase = __FW_P_DONE;
         nl_lines = lines;
-        if (!$test$plusargs("fw_edges")) return write_netlist();
+        return nerrs();
+    endfunction
+
+    // The number of FW-E- diagnostics so far.
+    static function int nerrs();
+        int nerr = 0;
         foreach (diags[i]) if (diags[i].id.substr(0, 4) == "FW-E-") nerr++;
         return nerr;
     endfunction
 
-    // Writes the netlist when +fw_netlist=<path> is given; after a run, it
-    // holds the run's diagnostics too. Returns the number of errors.
-    static function int write_netlist();
-        string nl;
-        string keys[$];
-        __fw_rt_obj by_path[string];
-        int fd, nerr = 0;
-        foreach (diags[i]) if (diags[i].id.substr(0, 4) == "FW-E-") nerr++;
-        if ($value$plusargs("fw_netlist=%s", nl)) begin
-            string dk[$];
-            string dseen[string];
-            fd = $fopen(nl, "w");
-            if (fd == 0) begin
-                $display("FW-E-RT-IO: cannot write %s", nl);
-                return nerr + 1;
-            end
-            $fwrite(fd, "{\n  \"top\": %s,\n  \"objects\": [", __fw_rt_str::jstr(top.tname));
-            foreach (objs[i]) begin
-                by_path[objs[i].path] = objs[i];
-                keys.push_back(objs[i].path);
-            end
-            keys.sort();
-            foreach (keys[i]) $fwrite(fd, "%s\n    %s", i ? "," : "", by_path[keys[i]].json());
-            $fwrite(fd, "\n  ],\n  \"nets\": [");
-            keys.delete();
-            foreach (nl_lines[k]) keys.push_back(k);
-            keys.sort();
-            foreach (keys[i]) $fwrite(fd, "%s\n    %s", i ? "," : "", nl_lines[keys[i]]);
-            $fwrite(fd, "\n  ],\n  \"diagnostics\": [");
-            foreach (diags[i]) begin
-                string k = {diags[i].path, " ", diags[i].id};
-                if (dseen.exists(k)) continue;
-                dseen[k] = {"{\"id\": \"", diags[i].id, "\", \"path\": ", __fw_rt_str::jstr(diags[i].path), "}"};
-                dk.push_back(k);
-            end
-            dk.sort();
-            foreach (dk[i]) $fwrite(fd, "%s\n    %s", i ? "," : "", dseen[dk[i]]);
-            $fwrite(fd, "\n  ]");
-            __fw_rt_proto::write(fd);
-            __fw_rt_api::write(fd);
-            $fwrite(fd, "\n}\n");
-            $fclose(fd);
-        end
-        return nerr;
-    endfunction
 
 endclass
+

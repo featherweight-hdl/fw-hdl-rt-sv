@@ -12,18 +12,24 @@
 `ifndef FW_HDL_MACROS_SVH
 `define FW_HDL_MACROS_SVH
 
-`define fw_component_utils(T) \
+// __fw_comp_utils: create() for T; CONV is the class's converter record
+// (__fw_conv) for a transactor or abstractor, else null.
+`define __fw_comp_utils(T, CONV) \
     typedef T __fw_self_t; \
     static function T create(string name, fw_component parent, \
                              params_t p = mk_params()); \
         T __fw_obj; \
         fw_hdl_pkg::__fw_rt_box #(params_t)::push(p); \
-        fw_hdl_pkg::__fw_rt::begin_comp(name, parent, $typename(T)); \
+        fw_hdl_pkg::__fw_rt::begin_comp(name, parent, \
+            fw_hdl_pkg::__fw_rt_name_of #(T)::make($typename(T)), CONV); \
         __fw_obj = new(); \
         fw_hdl_pkg::__fw_rt::end_comp(__fw_obj); \
         fw_hdl_pkg::__fw_rt_box #(params_t)::pop(); \
         return __fw_obj; \
     endfunction
+
+`define fw_component_utils(T) \
+    `__fw_comp_utils(T, null)
 
 `define fw_extern_utils(T, MODULE) \
     `fw_component_utils(T) \
@@ -58,52 +64,65 @@
     `fw_component_utils(this_t)
 
 // As the spec's: get_type() returns the specialization's handle; its first
-// call registers the protocol (fw_rt_proto.svh).
-`define fw_protocol_utils(C) \
+// call registers the protocol (fw_rt_proto.svh). Plus __fw_family(): the
+// family's record, keyed on the bare class name C (the default
+// specialization), so all specializations share it.
+`define fw_protocol_utils(C, REQ=fw_hdl_pkg::fw_no_api, RSP=fw_hdl_pkg::fw_no_api) \
+    typedef REQ __fw_req_api; \
+    typedef RSP __fw_rsp_api; \
     static function fw_protocol_type get_type(); \
         return fw_protocol_type_of #(C)::get(`"C`"); \
+    endfunction \
+    static function fw_hdl_pkg::__fw_rt_family __fw_family(); \
+        return fw_hdl_pkg::__fw_rt_family_of #(C)::get(); \
     endfunction
 
-`define fw_protocol_param_utils(C) \
+`define fw_protocol_param_utils(C, REQ=fw_hdl_pkg::fw_no_api, RSP=fw_hdl_pkg::fw_no_api) \
+    typedef REQ __fw_req_api; \
+    typedef RSP __fw_rsp_api; \
     static function fw_protocol_type get_type(); \
         return fw_protocol_type_of #(this_t)::get(`"C`"); \
+    endfunction \
+    static function fw_hdl_pkg::__fw_rt_family __fw_family(); \
+        return fw_hdl_pkg::__fw_rt_family_of #(C)::get(); \
     endfunction
 
-// As the spec's, plus __fw_conv_reg, whose static initializer registers
-// the class as a converter. The pin mixin that decides its role
-// (fw_mirror -> target, fw_monitor -> monitor, fw_bundle -> initiator) is
-// an instance field, not knowable at this static registration time, so
-// FW_ROLE_INITIATOR here is only a placeholder: __fw_rt_proto::xtor_role
-// (fw_rt_proto.svh) derives the real role from a built instance's pins
-// when the netlist is written.
-`define fw_xtor_utils(C, PROTO) \
-    `fw_component_utils(C) \
-    static function fw_protocol_type __fw_xtor_protocol(); \
-        return PROTO::get_type(); \
-    endfunction \
-    static bit __fw_conv_reg = fw_hdl_pkg::__fw_rt_proto::add_conv($typename(C), \
-        PROTO::get_type(), PROTO::get_type(), FW_ROLE_INITIATOR, 1, fw_ctor_of #(fw_component, C)::get());
+`define fw_protocol_prefix(S) \
+    localparam string __fw_prefix = S;
 
-`define fw_xtor_param_utils(C, PROTO) \
-    `fw_xtor_utils(this_t, PROTO)
+// As the spec's, plus __fw_conv: the class's converter record, made once
+// by its static initializer under its protocol's handle, from the base
+// class's static protocol() and role(). create() gives it to each
+// instance, so nothing is looked up by type.
+`define fw_xtor_utils(C) \
+    `__fw_comp_utils(C, __fw_conv) \
+    static fw_hdl_pkg::__fw_rt_conv __fw_conv = fw_hdl_pkg::__fw_rt_proto::add_conv( \
+        fw_hdl_pkg::__fw_rt_name_of #(C)::make($typename(C)), protocol(), protocol(), role(), 1, fw_ctor_of #(fw_component, C)::get());
+
+`define fw_xtor_param_utils(C) \
+    `fw_xtor_utils(this_t)
 
 `define fw_abstractor_utils(C, FROM, TO) \
-    `fw_component_utils(C) \
+    `__fw_comp_utils(C, __fw_conv) \
     static function fw_protocol_type __fw_abs_from(); \
         return FROM::get_type(); \
     endfunction \
     static function fw_protocol_type __fw_abs_to(); \
         return TO::get_type(); \
     endfunction \
-    static bit __fw_conv_reg = fw_hdl_pkg::__fw_rt_proto::add_conv($typename(C), \
-        FROM::get_type(), TO::get_type(), FW_ROLE_INITIATOR, 0, fw_ctor_of #(fw_component, C)::get());
+    static fw_hdl_pkg::__fw_rt_conv __fw_conv = fw_hdl_pkg::__fw_rt_proto::add_conv( \
+        fw_hdl_pkg::__fw_rt_name_of #(C)::make($typename(C)), FROM::get_type(), TO::get_type(), FW_ROLE_INITIATOR, 0, \
+        fw_ctor_of #(fw_component, C)::get());
 
 `define fw_abstractor_param_utils(C, FROM, TO) \
     `fw_abstractor_utils(this_t, FROM, TO)
 
 // As the spec's, plus __fw_bundle_reg, whose initializer registers each
 // instance with the protocol (fw_protocol::of answers from it).
-`define fw_bundle_protocol(PROTO) \
+`define fw_bundle_utils(C, PROTO) \
+    typedef PROTO __fw_proto; \
+    typedef __fw_proto::__fw_req_api __fw_req_api; \
+    typedef __fw_proto::__fw_rsp_api __fw_rsp_api; \
     static function fw_protocol_type __fw_bundle_protocol(); \
         return PROTO::get_type(); \
     endfunction \

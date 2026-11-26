@@ -1,10 +1,11 @@
 // fw_rt_proc.svh: processes (layer 2, semantics/processes.md). Discovery
-// after elaboration, writer learning ("Register or wire", FW-E-WRITE-MULTI),
+// after elaboration, writer learning ("Register or wire", FW-E-WRITE-MULTI;
+// Crossings C5, FW-E-XING-DRIVE-TWICE),
 // the clock domain of a step block ("Domain of a process",
 // FW-E-STEP-DOMAINS), and where a write waits: a comb write for the
 // settle's next pass (update_wires), a step or reset_state write for its
-// clock domain's commit (commit). The edge loop that calls them is the
-// kernel's.
+// clock domain's commit (commit); a run() write does not wait (C3). The edge
+// loop that calls them is the kernel's.
 //
 // Kernel contract: call() a step block only at edges of its clk (null:
 // no clock). A block of a component with interfaces in more than one clock
@@ -128,48 +129,84 @@ class __fw_rt_procs;
         return null;
     endfunction
 
-    // A write to h by the running block: learns the net's writer; 0 drops
-    // the write (a second writer: FW-E-WRITE-MULTI, once per net).
-    // reset_state() writes registers its component's step blocks own, so
-    // it is not a writer.
-    static function bit wrote(fw_object h);
+    // A write to h by the running block: learns the net's writers; 0 drops
+    // the write. A net has one writer block, plus the run() of a step
+    // writer's component (its default and drive, C5); any other second
+    // writer is FW-E-WRITE-MULTI, once per net. A second task write sampled
+    // by the same edge of h's clock domain is FW-E-XING-DRIVE-TWICE, once per
+    // net, unless the same thread makes it in the same time step and it
+    // restores the value from before the first (restores, against c's
+    // xbase): then it undoes that write, and the edge has none. reset_state() writes registers its component's step blocks own,
+    // so it is not a writer.
+    static function bit wrote(fw_object h, __fw_rt_cell c = null, bit restores = 0);
         __fw_rt_obj o = __fw_rt::impl(h);
         __fw_rt_proc rp = running();
+        __fw_rt_proc other;
         __fw_rt_net n;
         if (rp == null || o == null || o.net == null || rp.kind == __FW_PK_RESET) return 1;
         n = o.net;
-        if (n.writer == null) n.writer = rp;
-        else if (n.writer != rp) begin
+        // a writer is learned only when it doesn't conflict, so the first
+        // keeps writing
+        if (rp.kind == __FW_PK_RUN) begin
+            if (n.task_wr != null && n.task_wr != rp) other = n.task_wr;
+            else if (n.writer != null && !drives(n.writer, rp)) other = n.writer;
+            else n.task_wr = rp;
+        end else begin
+            if (n.writer != null && n.writer != rp) other = n.writer;
+            else if (n.task_wr != null && !drives(rp, n.task_wr)) other = n.task_wr;
+            else n.writer = rp;
+        end
+        if (other != null) begin
             if (!n.multi)
                 __fw_rt::diag("FW-E-WRITE-MULTI", o.path,
-                              {"written by ", n.writer.label(), " and ", rp.label()});
+                              {"written by ", other.label(), " and ", rp.label()});
             n.multi = 1;
             return 0;
+        end
+        if (rp.kind == __FW_PK_RUN) begin
+            __fw_rt_obj d = sig_clock(o);
+            int k = d == null ? 0 : d.dedges + 1;   // the edge that samples it
+            process s = process::self();
+            if (k != 0 && n.tsamp == k && restores && n.tproc == s && n.ttime == $realtime) begin
+                n.tsamp = 0;                            // undone
+                return 1;
+            end
+            if (k != 0 && n.tsamp == k) begin
+                if (!n.twice)
+                    __fw_rt::diag("FW-E-XING-DRIVE-TWICE", o.path,
+                                  $sformatf("a second task write sampled by edge %0d of %s; ignored",
+                                            k, d.path));
+                n.twice = 1;
+                return 0;
+            end
+            n.tsamp = k;
+            n.tproc = s;
+            n.ttime = $realtime;
+            if (c != null) c.mark_base();
         end
         return 1;
     endfunction
 
+    // 1 if step block s gives the default of a signal run() r drives (C5):
+    // both of one component.
+    static function bit drives(__fw_rt_proc s, __fw_rt_proc r);
+        return s.kind == __FW_PK_STEP && s.comp == r.comp;
+    endfunction
+
     // Queues a write: outside a block for __fw_rt_val::update(), from a comb
-    // block for update_wires(), from run() for its signal's clock domain's
-    // commit, from any other for the end of the call.
+    // block for update_wires(), from any other block for the end of the
+    // call. A run() write takes effect at once, and settles (C3).
     static function void request(fw_object h, __fw_rt_cell c);
         __fw_rt_proc rp = running();
-        __fw_rt_obj d;
         if (rp == null) begin
             __fw_rt_val::request(c);
             return;
         end
-        if (c.pend) return;
         if (rp.kind == __FW_PK_RUN) begin
-            d = __fw_rt::impl(h);
-            d = d == null ? null : sig_clock(d);
-            if (d == null) __fw_rt_val::request(c);
-            else begin
-                c.pend = 1;
-                d.dpend.push_back(c);
-            end
+            __fw_rt_kern::write_now(c);
             return;
         end
+        if (c.pend) return;
         c.pend = 1;
         if (rp.kind == __FW_PK_COMB) begin
             wires.push_back(c);

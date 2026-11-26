@@ -2,7 +2,9 @@
 // values"). Each net has one value cell, typed by the signal class that first
 // reads or writes it; every member's __fw_rt_obj points to the net. A write
 // stores a pending value (request-update); the kernel makes pending values
-// visible with __fw_rt_val::update() at its update points.
+// visible with __fw_rt_val::update() at its update points. A cell keeps its
+// value from before its first change in each edge group (C2: task code at
+// an edge reads it).
 
 typedef class __fw_rt_proc;
 
@@ -10,17 +12,26 @@ typedef class __fw_rt_proc;
 // by its subclass.
 virtual class __fw_rt_cell;
     bit pend;               // a write waits for the next update
+    int pg;                 // the edge group (__fw_rt_val::gen) pre is from
     pure virtual function bit commit();     // pending -> visible; 1 if changed
     pure virtual function void drop();      // forgets the pending write
     pure virtual function string ival();    // the visible value, decimal
+    pure virtual function string ival_pre(); // pre, decimal
+    pure virtual function void mark_base();  // xbase = cur (C5)
 endclass
 
 class __fw_rt_cell_t #(type T = int) extends __fw_rt_cell;
     T cur;
     T nxt;
+    T pre;          // the value before the first change since group pg began
+    T xbase;        // cur before the first task write for the next edge (C5)
 
     virtual function bit commit();
         bit ch = (cur !== nxt);
+        if (ch && pg != __fw_rt_val::gen) begin
+            pre = cur;
+            pg = __fw_rt_val::gen;
+        end
         cur = nxt;
         pend = 0;
         return ch;
@@ -31,8 +42,17 @@ class __fw_rt_cell_t #(type T = int) extends __fw_rt_cell;
         pend = 0;
     endfunction
 
+    virtual function void mark_base();
+        xbase = cur;
+    endfunction
+
     virtual function string ival();
         logic [$bits(T)-1:0] v = cur;
+        return $sformatf("%0d", v);
+    endfunction
+
+    virtual function string ival_pre();
+        logic [$bits(T)-1:0] v = pre;
         return $sformatf("%0d", v);
     endfunction
 
@@ -65,11 +85,17 @@ class __fw_rt_net;
     string        tie;          // 'h<hex>, as fw_signal::tie records it
     __fw_rt_cell  val;
     __fw_rt_proc  writer;       // the first block that wrote it (processes.md)
+    __fw_rt_proc  task_wr;      // the run() that wrote it (Crossings, C5)
     bit           multi;        // FW-E-WRITE-MULTI reported
+    int           tsamp;        // the edge that samples the last task write (C5)
+    process       tproc;        // the thread of the last task write, and
+    realtime      ttime;        // its time: a write by it then may undo it (C5)
+    bit           twice;        // FW-E-XING-DRIVE-TWICE reported
 endclass
 
 class __fw_rt_val;
     static bit           formed;
+    static int           gen;           // edge groups begun (__fw_rt_kern::group)
     static __fw_rt_cell  pending[$];
     static int           par[int];      // union-find over __fw_rt_obj.seq
 

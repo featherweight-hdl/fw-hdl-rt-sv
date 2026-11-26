@@ -4,22 +4,9 @@
 // A domain object's record is an __fw_rt_obj of kind __FW_K_DOMAIN; the
 // associations, drivers and stated port names and derivations live in the
 // records of the objects that hold them. The kind-generic bodies of
-// fw_domain #(K) (fw_rt_domain.svh) pass the kind's handle and the %p text
-// of its params here.
-//
-// Domain handles inside a params value cannot be told apart in %p (Verilator
-// prints a nested handle as its class name), so the params JSON writes the
-// handles it can reach by name: every kind's `from`, and fw_reset_kind's
-// `clock`. A handle in another field of a user kind is written as its class
-// name.
-
-// A kind's params value, or a pin attribute value, held with its type.
-virtual class __fw_rt_held_base;
-endclass
-
-class __fw_rt_held #(type T = int) extends __fw_rt_held_base;
-    T v;
-endclass
+// fw_domain #(K) (fw_rt_domain.svh) pass the kind's handle and its params
+// or pin attribute value held with its type (__fw_rt_held). Checks read the
+// typed values; their text comes from acc only when the netlist is written.
 
 // A waiver made by waive().
 class __fw_rt_waiver;
@@ -53,30 +40,6 @@ class __fw_rt_dom;
         return o == null ? "null" : __fw_rt_str::jstr(o.path);
     endfunction
 
-    // The JSON of a struct value printed with %p: its fields, with `from`
-    // and (when has_clock) `clock` written as paths.
-    static function string val_json(string pstr, __fw_rt_obj from[$], bit has_clock,
-                                    __fw_rt_obj clock, ref __fw_rt_field fs[$]);
-        __fw_rt_pj pj = new;
-        string r = "{";
-        pj.fields(pstr, fs);
-        foreach (fs[i]) begin
-            if (fs[i].name == "from") begin
-                string l = "[";
-                foreach (from[j]) l = {l, j ? ", " : "", jpath(from[j])};
-                fs[i].json = {l, "]"};
-            end else if (fs[i].name == "clock" && has_clock) fs[i].json = jpath(clock);
-            r = {r, i ? ", " : "", __fw_rt_str::jstr(fs[i].name), ": ", fs[i].json};
-        end
-        return {r, "}"};
-    endfunction
-
-    static function string attr_json(string pstr);
-        __fw_rt_obj none[$];
-        __fw_rt_field fs[$];
-        return val_json(pstr, none, 0, null, fs);
-    endfunction
-
     static function bit is_reset(fw_domain_kind_type k);
         return k == fw_reset_kind::get_type();
     endfunction
@@ -88,18 +51,13 @@ class __fw_rt_dom;
         return null;
     endfunction
 
-    static function string field(__fw_rt_field fs[$], string name);
-        foreach (fs[i]) if (fs[i].name == name) return fs[i].json;
-        return "";
-    endfunction
-
     // ---- creation ----
 
     // Creates the record of domain d. Sources (and a reset's clock) are
     // checked first: an error stops the call, and d gets a detached record.
     static function void create(fw_domain_base d, string name, fw_component parent,
-                                fw_domain_kind_type k, string raw_type,
-                                __fw_rt_held_base held, fw_domain_base from[$], string pstr);
+                                fw_domain_kind_type k, __fw_rt_name tname,
+                                __fw_rt_held_base held, fw_domain_base from[$]);
         __fw_rt_obj p = __fw_rt::impl(parent);
         __fw_rt_obj o, srcs[$], clk;
         fw_domain_base ch;
@@ -131,12 +89,11 @@ class __fw_rt_dom;
             o.kind = __FW_K_DOMAIN;
             o.parent = p;
             o.detached = 1;
-        end else o = __fw_rt::new_obj(name, parent, __FW_K_DOMAIN, raw_type, __FW_D_NONE, 0);
+        end else o = __fw_rt::new_obj(name, parent, __FW_K_DOMAIN, tname, __FW_D_NONE, 0);
         o.dkind = k;
         o.dheld = held;
         o.dfrom = srcs;
         o.dclock = clk;
-        o.dparams_json = val_json(pstr, srcs, is_reset(k), clk, o.dfields);
         __fw_rt::attach(d, o);
     endfunction
 
@@ -227,13 +184,16 @@ class __fw_rt_dom;
 
     // ---- drivers and pins ----
 
-    static function void add_driver(__fw_rt_obj d, string ky, string js);
+    // pre: the driver's JSON up to its attribute; ah: the attribute, typed.
+    static function void add_driver(__fw_rt_obj d, string ky, string pre, __fw_rt_held_base ah);
         d.drv_keys.push_back(ky);
-        d.drv_json.push_back(js);
+        d.drv_pre.push_back(pre);
+        d.drv_attr.push_back(ah);
         d.realized = 1;
     endfunction
 
-    static function void drive(fw_domain_base dh, fw_domain_kind_type k, fw_signal_base sh, string apstr);
+    static function void drive(fw_domain_base dh, fw_domain_kind_type k, fw_signal_base sh,
+                               __fw_rt_held_base ah);
         __fw_rt_obj d = __fw_rt::impl(dh), s = __fw_rt::impl(sh), c = __fw_rt::cur;
         if (d == null || d.detached) return;
         if (__fw_rt::phase != __FW_P_CONNECT || c == null) begin
@@ -255,23 +215,18 @@ class __fw_rt_dom;
             return;
         end
         begin
-            __fw_rt_obj none[$];
-            __fw_rt_field fs[$];
-            string aj = val_json(apstr, none, 0, null, fs);
-            add_driver(d, s.path, {"{\"signal\": ", __fw_rt_str::jstr(s.path),
-                                   ", \"attr\": ", aj, "}"});
+            __fw_rt_held #(fw_reset_kind::pin_attr_t) ra;
+            add_driver(d, s.path, {"{\"signal\": ", __fw_rt_str::jstr(s.path)}, ah);
             d.dsig = s;
-            d.dlow = field(fs, "active_low") == "1";
+            d.dlow = $cast(ra, ah) && ra.v.active_low;
         end
     endfunction
 
     // pin() (out = 0) and pin_out() (out = 1) of the extern map being filled.
     static function void pin(string name, fw_domain_kind_type k, fw_domain_base dh, bit out,
-                             string apstr);
+                             __fw_rt_held_base ah);
         __fw_rt_obj x, d;
         __fw_rt_dpin p;
-        __fw_rt_field af[$];
-        __fw_rt_obj none[$];
         if (__fw_rt::xm == null || __fw_rt::xm.comp == null) return;
         x = __fw_rt::xm.comp;
         if (!k.physical()) begin
@@ -287,35 +242,22 @@ class __fw_rt_dom;
         p.kname = k.name();
         p.dom = d;
         p.out = out;
-        p.attr = val_json(apstr, none, 0, null, af);
+        p.attr = ah;
         __fw_rt::xm.dpins.push_back(p);
         if (d == null) return;
         d.realized = 1;
         if (out)
             add_driver(d, {x.path, " ", name}, {"{\"extern\": ", __fw_rt_str::jstr(x.path),
-                       ", \"pin\": ", __fw_rt_str::jstr(name), ", \"attr\": ", p.attr, "}"});
+                       ", \"pin\": ", __fw_rt_str::jstr(name)}, ah);
         else if (is_reset(k)) begin
-            string want = field(af, "style");
-            if (want != $sformatf("%0d", fw_reset_kind::ANY) && want != field(d.dfields, "style"))
+            __fw_rt_held #(fw_reset_kind::pin_attr_t) want;
+            __fw_rt_held #(fw_reset_kind::params_t) have;
+            if ($cast(want, ah) && $cast(have, d.dheld) && want.v.style != fw_reset_kind::ANY
+                    && want.v.style != have.v.style)
                 __fw_rt::diag("FW-W-DOM-STYLE", x.path, {"pin '", name, "' expects another reset style"});
         end
     endfunction
 
-    // The "domain_pins" member of an extern record, or "" when there are none.
-    static function string dpins_json(__fw_rt_dpin ps[$]);
-        string by_pin[string];
-        string r = ", \"domain_pins\": {";
-        int n = 0;
-        if (ps.size() == 0) return "";
-        foreach (ps[i])
-            if (!by_pin.exists(ps[i].pin))
-                by_pin[ps[i].pin] = {"{\"kind\": ", __fw_rt_str::jstr(ps[i].kname),
-                                     ", \"domain\": ", jpath(ps[i].dom),
-                                     ", \"dir\": \"", ps[i].out ? "out" : "in",
-                                     "\", \"attr\": ", ps[i].attr, "}"};
-        foreach (by_pin[k]) r = {r, n++ ? ", " : "", __fw_rt_str::jstr(k), ": ", by_pin[k]};
-        return {r, "}"};
-    endfunction
 
     // ---- statements a component makes about its class ----
 
@@ -339,13 +281,10 @@ class __fw_rt_dom;
     endfunction
 
     static function void provides(fw_component comp, fw_domain_kind_type k, string assoc,
-                                  __fw_rt_held_base held, fw_domain_base from[$], string pstr);
-        __fw_rt_obj o, srcs[$];
-        __fw_rt_field fs[$];
+                                  __fw_rt_held_base held);
+        __fw_rt_obj o;
         if (!own(comp, "provides", o)) return;
-        foreach (from[i]) srcs.push_back(__fw_rt::impl(from[i]));
-        o.provs[key(k, assoc)] = val_json(pstr, srcs, is_reset(k),
-                                          is_reset(k) ? __fw_rt::impl(reset_clock(held)) : null, fs);
+        o.provh[key(k, assoc)] = held;
     endfunction
 
     static function void waive(fw_domain_kind_type k, fw_object ha, fw_object hb, string reason);
@@ -497,12 +436,12 @@ class __fw_rt_dom;
                 if (nm != "" && !o.aread.exists(ky))
                     __fw_rt::diag("FW-E-DOM-UNUSED", o.path, {"named association '", nm, "' is never read"});
             end
-            foreach (o.provs[ky]) begin
+            foreach (o.provh[ky]) begin
                 string kn, nm;
                 __fw_rt_obj d;
                 split_key(ky, kn, nm);
                 d = get(o, kn, nm, 0);
-                if (d != null && d.dparams_json != o.provs[ky])
+                if (d != null && (d.dheld == null || !d.dheld.same(o.provh[ky])))
                     __fw_rt::diag("FW-E-DOM-DERIV", o.path, {"'", nm, "' resolves to ", d.path,
                                   ", whose derivation is not the one stated"});
             end
@@ -518,70 +457,5 @@ class __fw_rt_dom;
         end
     endfunction
 
-    // ---- netlist ----
-
-    static function string map2_json(string m[string]);
-        string r = "{", cur_k = "";
-        int n = 0;
-        foreach (m[ky]) begin
-            string kn, nm;
-            split_key(ky, kn, nm);
-            if (kn != cur_k) begin
-                if (n) r = {r, "}, "};
-                r = {r, __fw_rt_str::jstr(kn), ": {"};
-                cur_k = kn;
-                n = 0;
-            end
-            r = {r, n++ ? ", " : "", __fw_rt_str::jstr(nm), ": ", m[ky]};
-        end
-        return {r, "}}"};
-    endfunction
-
-    // The domain members of o's netlist record, each with a leading ", ".
-    static function string json(__fw_rt_obj o);
-        string r = "";
-        if (o.kind == __FW_K_DOMAIN) begin
-            string ks[$], byk[string];
-            r = {r, ", \"drivers\": ["};
-            foreach (o.drv_keys[i]) begin
-                string k = o.drv_keys[i];
-                while (byk.exists(k)) k = {k, " "};
-                byk[k] = o.drv_json[i];
-            end
-            foreach (byk[k]) ks.push_back(k);
-            foreach (ks[i]) r = {r, i ? ", " : "", byk[ks[i]]};
-            return {r, "]"};
-        end
-        if (o.assoc.size()) begin
-            string m[string];
-            foreach (o.assoc[ky]) m[ky] = __fw_rt_str::jstr(o.assoc[ky].path);
-            r = {r, ", \"assoc\": ", map2_json(m)};
-        end
-        if (o.kind != __FW_K_COMPONENT) return r;
-        begin
-            string ws[string], ks[$];
-            foreach (waivers[i])
-                if (waivers[i].scope == o)
-                    ws[{waivers[i].a.path, " ", waivers[i].b.path, " ", waivers[i].k.name(), " ",
-                        $sformatf("%0d", i)}] =
-                        {"{\"kind\": ", __fw_rt_str::jstr(waivers[i].k.name()),
-                         ", \"a\": ", __fw_rt_str::jstr(waivers[i].a.path),
-                         ", \"b\": ", __fw_rt_str::jstr(waivers[i].b.path),
-                         ", \"reason\": ", __fw_rt_str::jstr(waivers[i].reason), "}"};
-            if (ws.size()) begin
-                foreach (ws[k]) ks.push_back(k);
-                r = {r, ", \"waivers\": ["};
-                foreach (ks[i]) r = {r, i ? ", " : "", ws[ks[i]]};
-                r = {r, "]"};
-            end
-        end
-        if (o.pnames.size()) begin
-            string m[string];
-            foreach (o.pnames[ky]) m[ky] = __fw_rt_str::jstr(o.pnames[ky]);
-            r = {r, ", \"port_names\": ", map2_json(m)};
-        end
-        if (o.provs.size()) r = {r, ", \"provides\": ", map2_json(o.provs)};
-        return r;
-    endfunction
 
 endclass

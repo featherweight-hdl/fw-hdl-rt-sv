@@ -5,7 +5,7 @@
 // Defaults are repeated because Verilator takes them from the body.
 
 function fw_domain_kind_type fw_domain_base::kind();
-    __fw_rt_obj o = __fw_rt_acc::get(this);
+    __fw_rt_obj o = __fw_rt_impl_of::get(this);
     return o == null ? null : o.dkind;
 endfunction
 
@@ -14,6 +14,8 @@ function fw_domain_kind_type_of::this_t fw_domain_kind_type_of::get();
     if (__fw_inst == null) __fw_inst = new;
     return __fw_inst;
 endfunction
+// Display text, never from acc: rt-sv keys its domain tables by it while
+// it elaborates.
 function string fw_domain_kind_type_of::name();
     return __fw_rt_str::tn($typename(T));
 endfunction
@@ -23,8 +25,8 @@ function fw_domain::this_t fw_domain::create(string name, fw_component parent,
     this_t d = new();
     __fw_rt_held #(params_t) h = new;
     h.v = p;
-    __fw_rt_dom::create(d, name, parent, fw_domain_kind_type_of #(K)::get(), $typename(this_t),
-                        h, p.from, $sformatf("%p", p));
+    __fw_rt_dom::create(d, name, parent, fw_domain_kind_type_of #(K)::get(),
+                        __fw_rt_name_of #(this_t)::make($typename(this_t)), h, p.from);
     return d;
 endfunction
 function void fw_domain::set(fw_object obj, this_t dom, string name = "");
@@ -41,11 +43,15 @@ function fw_domain_rel_e fw_domain::relate(this_t a, this_t b);
 endfunction
 function void fw_domain::pin(fw_extern_map m, string name, this_t dom = null,
                              pin_attr_t attr = K::pin_default());
-    __fw_rt_dom::pin(name, fw_domain_kind_type_of #(K)::get(), dom, 0, $sformatf("%p", attr));
+    __fw_rt_held #(pin_attr_t) ah = new;
+    ah.v = attr;
+    __fw_rt_dom::pin(name, fw_domain_kind_type_of #(K)::get(), dom, 0, ah);
 endfunction
 function void fw_domain::pin_out(fw_extern_map m, string name, this_t dom,
                                  pin_attr_t attr = K::pin_default());
-    __fw_rt_dom::pin(name, fw_domain_kind_type_of #(K)::get(), dom, 1, $sformatf("%p", attr));
+    __fw_rt_held #(pin_attr_t) ah = new;
+    ah.v = attr;
+    __fw_rt_dom::pin(name, fw_domain_kind_type_of #(K)::get(), dom, 1, ah);
 endfunction
 function void fw_domain::waive(fw_object a, fw_object b, string reason);
     __fw_rt_dom::waive(fw_domain_kind_type_of #(K)::get(), a, b, reason);
@@ -56,14 +62,15 @@ endfunction
 function void fw_domain::provides(fw_component comp, string assoc, params_t p);
     __fw_rt_held #(params_t) h = new;
     h.v = p;
-    __fw_rt_dom::provides(comp, fw_domain_kind_type_of #(K)::get(), assoc, h, p.from,
-                          $sformatf("%p", p));
+    __fw_rt_dom::provides(comp, fw_domain_kind_type_of #(K)::get(), assoc, h);
 endfunction
 function void fw_domain::drive(fw_signal_base sig, pin_attr_t attr = K::pin_default());
-    __fw_rt_dom::drive(this, fw_domain_kind_type_of #(K)::get(), sig, $sformatf("%p", attr));
+    __fw_rt_held #(pin_attr_t) ah = new;
+    ah.v = attr;
+    __fw_rt_dom::drive(this, fw_domain_kind_type_of #(K)::get(), sig, ah);
 endfunction
 function fw_domain::params_t fw_domain::params();
-    __fw_rt_obj o = __fw_rt_acc::get(this);
+    __fw_rt_obj o = __fw_rt_impl_of::get(this);
     __fw_rt_held #(params_t) h;
     params_t p;
     if (o != null && $cast(h, o.dheld)) return h.v;

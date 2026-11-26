@@ -2,7 +2,8 @@
 // fw_hdl_pkg, after fw_rt.svh. Semantics: fw-hdl-spec semantics/protocols.md.
 //
 // Registration runs from the macros (fw_hdl_macros.svh): a protocol's
-// record is made by its first get_type() call, which runs declare(); a
+// record is made by its first get_type() call, with the APIs its macro
+// names; a
 // converter registers from a static initializer of its class, so a
 // parameterized one registers only for the specializations in the image;
 // a bundle instance registers from a member initializer, and its type is
@@ -15,10 +16,24 @@ class __fw_rt_family extends fw_protocol_family;
     string pfx;
 endclass
 
+// The family record of protocol class C, one per family: C is the bare
+// class name, which in a parameterized class is its default
+// specialization, so every specialization gets the same record. The
+// protocol macros declare __fw_family() returning it; nothing is looked
+// up by name.
+class __fw_rt_family_of #(type C = int) extends __fw_rt_family;
+    static function __fw_rt_family get();
+        static __fw_rt_family_of #(C) inst;
+        if (inst == null) inst = new;
+        return inst;
+    endfunction
+endclass
+
 // A converter registration: a transactor (from == to, with a role) or an
 // abstractor (from is the lower protocol).
 class __fw_rt_conv;
-    string                  ty;         // canonical type spelling
+    __fw_rt_name            nm;         // the class's name (read when written)
+    string                  ty;         // its spelling, refreshed when written
     fw_protocol_type        from, to;
     fw_proto_role_e         role;
     bit                     is_xtor;
@@ -28,21 +43,20 @@ endclass
 // A specialization's record.
 class __fw_rt_proto_rec;
     fw_protocol_type h;
-    string           n;                 // canonical name
+    string           n;                 // canonical name, refreshed when written
+    __fw_rt_name     nm;
     __fw_rt_family   fam;
     fw_api_type      req, rsp;
-    string           bundles[$];
+    __fw_rt_name     bundles[$];        // the bundle types that name it
     __fw_rt_conv     convs[$];          // converters with this protocol on a side
 endclass
 
 class __fw_rt_proto;
-    static __fw_rt_family    fams[string];          // by family name
     static __fw_rt_proto_rec recs[fw_protocol_type];
     static __fw_rt_proto_rec order[$];              // in registration order
-    static string            api_names[fw_api_type];
+    static __fw_rt_name      api_names[fw_api_type];
     static fw_protocol_type  inst_proto[fw_object]; // bundle and socket instances
-    static __fw_rt_conv      conv_by_type[string];  // component type -> converter
-    static __fw_rt_proto_rec cur;                   // the record declare() fills
+    static __fw_rt_proto_rec cur;                   // the record being made
 
     // The text inside the outermost #( ) of a type name; "" if none.
     static function string params_of(string n);
@@ -51,12 +65,6 @@ class __fw_rt_proto;
         return "";
     endfunction
 
-    // A type name without its parameters.
-    static function string family_of(string n);
-        for (int i = 0; i + 1 < n.len(); i++)
-            if (n[i] == "#" && n[i + 1] == "(") return n.substr(0, i - 1);
-        return n;
-    endfunction
 
     static function __fw_rt_proto_rec rec(fw_protocol_type h);
         if (h == null || !recs.exists(h)) return null;
@@ -66,21 +74,22 @@ class __fw_rt_proto;
     // ---- registration ----
 
     // Makes the record of specialization h (canonical name raw) in family
-    // fname, then runs the protocol's declare() through the caller: the
-    // caller brackets P::declare(d) with begin_decl/end_decl.
-    static function __fw_rt_proto_rec begin_decl(fw_protocol_type h, string fname, string raw);
+    // f (P::__fw_family(), named fname). The caller (fw_protocol_type_of::
+    // get) then registers P's APIs and prefix, between begin_decl and
+    // end_decl.
+    static function __fw_rt_proto_rec begin_decl(fw_protocol_type h, __fw_rt_family f,
+                                                 string fname, __fw_rt_name nm);
         __fw_rt_proto_rec r = new;
         __fw_rt_proto_rec prev = cur;
         r.h = h;
-        r.n = __fw_rt_str::tn(raw);
-        if (!fams.exists(fname)) begin
-            __fw_rt_family f = new;
+        r.nm = nm;
+        r.n = nm.display();
+        if (f.n == "") begin
             f.n = fname;
             f.pfx = (fname.len() > 6 && fname.substr(fname.len() - 6, fname.len() - 1) == "_proto")
                     ? fname.substr(0, fname.len() - 7) : fname;
-            fams[fname] = f;
         end
-        r.fam = fams[fname];
+        r.fam = f;
         recs[h] = r;
         order.push_back(r);
         cur = r;
@@ -91,10 +100,11 @@ class __fw_rt_proto;
         cur = prev;
     endfunction
 
+    // API a for direction dir; fw_no_api is none.
     static function void decl_api(fw_api_type a, fw_proto_dir_e dir);
-        if (cur == null || a == null) return;
+        if (cur == null || a == null || a == fw_api_type_of #(fw_no_api)::get()) return;
         if (a == cur.req || a == cur.rsp) begin
-            __fw_rt::diag("FW-E-PROTO-API", cur.n, {"API ", a.name(), " is registered twice"});
+            __fw_rt::diag("FW-E-PROTO-API", cur.n, {"API ", api_names[a].display(), " is registered twice"});
             return;
         end
         if (dir == FW_PROTO_REQ) begin
@@ -116,26 +126,28 @@ class __fw_rt_proto;
         if (cur != null) cur.fam.pfx = s;
     endfunction
 
-    static function void add_api(fw_api_type a, string raw);
-        api_names[a] = __fw_rt_str::tn(raw);
+    static function void add_api(fw_api_type a, __fw_rt_name nm);
+        api_names[a] = nm;
     endfunction
 
-    // A converter class's registration (static initializer).
-    static function bit add_conv(string raw, fw_protocol_type from, fw_protocol_type to,
-                                 fw_proto_role_e role, bit is_xtor,
-                                 fw_ctor #(fw_component) ctor);
+    // A converter class's registration (static initializer): its record,
+    // which the class keeps and gives each instance it creates.
+    static function __fw_rt_conv add_conv(__fw_rt_name nm,
+                                          fw_protocol_type from, fw_protocol_type to,
+                                          fw_proto_role_e role, bit is_xtor,
+                                          fw_ctor #(fw_component) ctor);
         __fw_rt_conv c = new;
         __fw_rt_proto_rec rf = rec(from), rt = rec(to);
-        c.ty = __fw_rt_str::tn(raw);
+        c.nm = nm;
+        c.ty = nm.display();
         c.from = from;
         c.to = to;
         c.role = role;
         c.is_xtor = is_xtor;
         c.ctor = ctor;
-        conv_by_type[c.ty] = c;
         if (rf != null) rf.convs.push_back(c);
         if (rt != null && rt != rf) rt.convs.push_back(c);
-        return 1;
+        return c;
     endfunction
 
     // A bundle instance's registration (member initializer).
@@ -146,249 +158,21 @@ class __fw_rt_proto;
 
     // Called by the bundle-role create bodies: adds the bundle type to its
     // protocol's bundles.
-    static function void bundle_created(fw_object b, string raw);
+    static function void bundle_created(fw_object b, __fw_rt_name n);
         __fw_rt_proto_rec r;
-        string n;
         if (!inst_proto.exists(b)) return;
         r = rec(inst_proto[b]);
         if (r == null) return;
-        if (__fw_rt::impl(b) != null) __fw_rt::impl(b).aproto = r.n;
-        n = __fw_rt_str::tn(raw);
+        if (__fw_rt::impl(b) != null) begin
+            __fw_rt::impl(b).aproto = r.n;
+            __fw_rt::impl(b).aph = r.h;
+        end
         foreach (r.bundles[i]) if (r.bundles[i] == n) return;
         r.bundles.push_back(n);
     endfunction
 
-    // ---- queries ----
 
-    static function fw_protocol_type of(fw_object x);
-        __fw_rt_obj o;
-        if (x == null) return null;
-        if (inst_proto.exists(x)) return inst_proto[x];
-        o = __fw_rt::impl(x);
-        if (o != null && o.kind == __FW_K_COMPONENT && conv_by_type.exists(o.tname)
-            && conv_by_type[o.tname].is_xtor)
-            return conv_by_type[o.tname].from;
-        return null;
-    endfunction
 
-    static function fw_proto_role_e role_of(fw_object b);
-        __fw_rt_obj o = __fw_rt::impl(b);
-        if (o != null && o.kind == __FW_K_MIRROR) return FW_ROLE_TARGET;
-        if (o != null && o.kind == __FW_K_MONITOR) return FW_ROLE_MONITOR;
-        return FW_ROLE_INITIATOR;
-    endfunction
-
-    static function fw_component_ctor_q abstractors(fw_protocol_type p);
-        fw_component_ctor_q q;
-        __fw_rt_proto_rec r = rec(p);
-        if (r != null)
-            foreach (r.convs[i]) if (!r.convs[i].is_xtor) q.push_back(r.convs[i].ctor);
-        return q;
-    endfunction
-
-    static function fw_ctor #(fw_component) abstractor_for(fw_protocol_type from, fw_protocol_type to);
-        __fw_rt_proto_rec r = rec(from);
-        if (r == null || to == null) return null;
-        foreach (r.convs[i])
-            if (!r.convs[i].is_xtor
-                && ((r.convs[i].from == from && r.convs[i].to == to)
-                    || (r.convs[i].from == to && r.convs[i].to == from)))
-                return r.convs[i].ctor;
-        return null;
-    endfunction
-
-    static function fw_protocol_type_q api_protocols(fw_api_type a);
-        fw_protocol_type_q q;
-        foreach (order[i]) if (order[i].req == a || order[i].rsp == a) q.push_back(order[i].h);
-        return q;
-    endfunction
-
-    // ---- the netlist's "protocols" table ----
-
-    static function string role_s(fw_proto_role_e r);
-        case (r)
-            FW_ROLE_TARGET:  return "target";
-            FW_ROLE_MONITOR: return "monitor";
-            default:         return "initiator";
-        endcase
-    endfunction
-
-    // A transactor's role, from its pin mixin (not knowable at
-    // `fw_xtor_utils`'s static registration time, since the mixin is an
-    // instance field): a fw_mirror pin makes it the target, a fw_monitor
-    // pin the monitor, a fw_bundle (driver) pin the initiator. Scans any
-    // built instance of the transactor type for its top-level pin member.
-    static function fw_proto_role_e xtor_role(string ty);
-        foreach (__fw_rt::objs[i]) begin
-            __fw_rt_obj o = __fw_rt::objs[i];
-            if (o.kind == __FW_K_COMPONENT && o.tname == ty && !o.detached) begin
-                foreach (o.children[j]) begin
-                    __fw_rt_obj c = o.children[j];
-                    if (c.kind == __FW_K_MIRROR) return FW_ROLE_TARGET;
-                    if (c.kind == __FW_K_MONITOR) return FW_ROLE_MONITOR;
-                    if (c.kind == __FW_K_BUNDLE) return FW_ROLE_INITIATOR;
-                end
-            end
-        end
-        return FW_ROLE_INITIATOR;
-    endfunction
-
-    // ---- FW-E-PROTO-XTOR ----
-
-    // The API spellings an endpoint type names: the parameters of
-    // fw_port#(A), fw_export#(A) or fw_socket#(OUT,IN), split at top-level
-    // commas.
-    static function void ep_apis(string tname, ref string q[$]);
-        string ps = params_of(tname), v = "";
-        int depth = 0;
-        for (int i = 0; i <= ps.len(); i++) begin
-            if (i == ps.len() || (depth == 0 && ps[i] == ",")) begin
-                if (v != "") q.push_back(v);
-                v = "";
-                continue;
-            end
-            if (ps[i] == "(" || ps[i] == "[" || ps[i] == "{") depth++;
-            if (ps[i] == ")" || ps[i] == "]" || ps[i] == "}") depth--;
-            v = {v, ps[i]};
-        end
-    endfunction
-
-    // Whether component o has a bundle port of r (bun) or an endpoint of
-    // one of r's APIs, or of its channel APIs <p>_req_if/<p>_rsp_if (api).
-    static function void sides(__fw_rt_obj o, __fw_rt_proto_rec r, output bit bun, output bit api);
-        bun = 0;
-        api = 0;
-        foreach (o.children[j]) begin
-            __fw_rt_obj c = o.children[j];
-            if (c.is_bundle() && c.aproto == r.n) bun = 1;
-            if (c.kind == __FW_K_API) begin
-                string q[$];
-                ep_apis(c.tname, q);
-                foreach (q[k])
-                    if ((r.req != null && q[k] == api_names[r.req])
-                            || (r.rsp != null && q[k] == api_names[r.rsp])
-                            || family_of(q[k]) == {r.fam.pfx, "_req_if"}
-                            || family_of(q[k]) == {r.fam.pfx, "_rsp_if"})
-                        api = 1;
-            end
-        end
-    endfunction
-
-    // A converter must connect what it registers for (protocols.md,
-    // "Converters"): a transactor a bundle port of its protocol and (but a
-    // monitor) an endpoint of one of its APIs; an abstractor an endpoint
-    // or bundle port of each side. Checked on the first created instance
-    // of each converter type, after the connect phase; the path is the
-    // class's family.
-    static function void check_convs();
-        bit done[string];
-        foreach (__fw_rt::objs[i]) begin
-            __fw_rt_obj o = __fw_rt::objs[i];
-            __fw_rt_conv c;
-            __fw_rt_proto_rec rf, rt;
-            string miss = "";
-            bit b, a, b2, a2;
-            if (o.kind != __FW_K_COMPONENT || o.detached || !conv_by_type.exists(o.tname)
-                    || done.exists(o.tname))
-                continue;
-            done[o.tname] = 1;
-            c = conv_by_type[o.tname];
-            rf = rec(c.from);
-            rt = rec(c.to);
-            if (rf == null || rt == null) continue;
-            sides(o, rf, b, a);
-            if (c.is_xtor) begin
-                if (!b) miss = {"a bundle port of ", rf.n};
-                if (!a && xtor_role(c.ty) != FW_ROLE_MONITOR)
-                    miss = {miss, miss == "" ? "" : " and ", "an endpoint of an API of ", rf.n};
-            end else begin
-                sides(o, rt, b2, a2);
-                if (!b && !a) miss = {"an endpoint or bundle port of ", rf.n};
-                if (!b2 && !a2)
-                    miss = {miss, miss == "" ? "" : " and ", "an endpoint or bundle port of ", rt.n};
-            end
-            if (miss != "")
-                __fw_rt::diag("FW-E-PROTO-XTOR", family_of(c.ty),
-                              {family_of(c.ty), ": missing ", miss});
-        end
-    endfunction
-
-    // A parameter value as JSON: a number, else a string.
-    static function string pval(string v);
-        int k;
-        if (v.len() != 0 && $sscanf(v, "%d", k) == 1 && $sformatf("%0d", k) == v) return v;
-        return __fw_rt_str::jstr(v);
-    endfunction
-
-    // params keyed by position ("0", "1", ...): SV has the values of a
-    // specialization's parameters but not their names (plan 8.10).
-    static function string params_json(string n);
-        string ps = params_of(n), r = "{", v = "";
-        int depth = 0, k = 0;
-        if (ps == "") return "{}";
-        for (int i = 0; i <= ps.len(); i++) begin
-            if (i == ps.len() || (depth == 0 && ps[i] == ",")) begin
-                r = {r, k ? ", " : "", $sformatf("\"%0d\": ", k), pval(v)};
-                k++;
-                v = "";
-                continue;
-            end
-            if (ps[i] == "(" || ps[i] == "[" || ps[i] == "{") depth++;
-            if (ps[i] == ")" || ps[i] == "]" || ps[i] == "}") depth--;
-            v = {v, ps[i]};
-        end
-        return {r, "}"};
-    endfunction
-
-    static function string rec_json(__fw_rt_proto_rec r);
-        string s, cs[$], cj[string];
-        s = {"{\"family\": ", __fw_rt_str::jstr(r.fam == null ? r.n : r.fam.n),
-             ", \"params\": ", params_json(r.n),
-             ", \"prefix\": ", __fw_rt_str::jstr(r.fam == null ? "" : r.fam.pfx), ", \"apis\": ["};
-        if (r.req != null) s = {s, "{\"dir\": \"req\", \"type\": ", __fw_rt_str::jstr(api_names[r.req]), "}"};
-        if (r.rsp != null) s = {s, r.req != null ? ", " : "", "{\"dir\": \"rsp\", \"type\": ",
-                                __fw_rt_str::jstr(api_names[r.rsp]), "}"};
-        s = {s, "], \"bundles\": ["};
-        foreach (r.bundles[i]) s = {s, i ? ", " : "", __fw_rt_str::jstr(r.bundles[i])};
-        s = {s, "], \"converters\": ["};
-        foreach (r.convs[i]) begin
-            __fw_rt_conv c = r.convs[i];
-            __fw_rt_proto_rec f = rec(c.from), t = rec(c.to);
-            string j = {"{\"type\": ", __fw_rt_str::jstr(c.ty),
-                        ", \"from\": ", __fw_rt_str::jstr(f == null ? "" : f.n),
-                        ", \"to\": ", __fw_rt_str::jstr(t == null ? "" : t.n)};
-            if (c.is_xtor) j = {j, ", \"role\": \"", role_s(xtor_role(c.ty)), "\""};
-            cj[c.ty] = {j, "}"};
-            cs.push_back(c.ty);
-        end
-        cs.sort();
-        foreach (cs[i]) s = {s, i ? ", " : "", cj[cs[i]]};
-        return {s, "]}"};
-    endfunction
-
-    // The protocols the design uses: those of its sockets, its bundle
-    // instances and its converter instances. Only when there are any.
-    static function void write(int fd);
-        __fw_rt_proto_rec used[string];
-        string keys[$];
-        foreach (__fw_rt::objs[i]) begin
-            __fw_rt_obj o = __fw_rt::objs[i];
-            if (o.aproto != "")
-                foreach (order[j]) if (order[j].n == o.aproto) used[o.aproto] = order[j];
-            if (o.kind == __FW_K_COMPONENT && conv_by_type.exists(o.tname)) begin
-                __fw_rt_proto_rec f = rec(conv_by_type[o.tname].from), t = rec(conv_by_type[o.tname].to);
-                if (f != null) used[f.n] = f;
-                if (t != null) used[t.n] = t;
-            end
-        end
-        foreach (used[k]) keys.push_back(k);
-        if (keys.size() == 0) return;
-        keys.sort();
-        $fwrite(fd, ",\n  \"protocols\": {");
-        foreach (keys[i])
-            $fwrite(fd, "%s\n    %s: %s", i ? "," : "", __fw_rt_str::jstr(keys[i]), rec_json(used[keys[i]]));
-        $fwrite(fd, "\n  }");
-    endfunction
 endclass
 
 // An api or cfg binding, from the port (or inner) side to the export (or
@@ -437,9 +221,9 @@ class __fw_rt_api;
     static __fw_rt_bind binds[$];
 
     // Records endpoint h: a port (out), an export, or a socket (both).
-    static function __fw_rt_obj create(fw_object h, string name, fw_object parent, string raw,
+    static function __fw_rt_obj create(fw_object h, string name, fw_object parent, __fw_rt_name tname,
                                        bit out, bit sock);
-        __fw_rt_obj o = __fw_rt::new_obj(name, parent, __FW_K_API, raw, __FW_D_NONE, 0);
+        __fw_rt_obj o = __fw_rt::new_obj(name, parent, __FW_K_API, tname, __FW_D_NONE, 0);
         __fw_rt::attach(h, o);
         o.aout = out;
         o.asock = sock;
@@ -593,8 +377,20 @@ virtual class __fw_rt_cfg_t #(type T = int) extends __fw_rt_cfg_c;
     static function void listen(fw_object h, fw_cfg_listener_if #(T) l);
         __fw_rt_obj r = __fw_rt::impl(h);
         __fw_rt_cfg_t #(T) c;
+        fw_object lo;
         if (r == null || l == null || !__fw_rt_cfg::cmap.exists(r)) return;
-        if ($cast(c, __fw_rt_cfg::cmap[r])) c.ls.push_back(l);
+        if (!$cast(c, __fw_rt_cfg::cmap[r])) return;
+        // A listener is structural, like a connection: added only from a
+        // component's phase method, so the netlist and the IR hold every
+        // one. Later (at run time) it is FW-E-CONN-PHASE and not attached.
+        if (__fw_rt::cur == null) begin
+            __fw_rt::diag("FW-E-CONN-PHASE", r.path, "add_listener outside a phase method");
+            return;
+        end
+        c.ls.push_back(l);
+        // An fw object (a component, an endpoint) is named by its path; a
+        // plain object has none.
+        __fw_rt_cfg::listened(r, $cast(lo, l) ? __fw_rt::impl(lo) : null);
     endfunction
 endclass
 
@@ -619,6 +415,11 @@ class __fw_rt_cfg;
     static __fw_rt_obj  cup[__fw_rt_obj];       // connect_up: inner -> outer
     static __fw_rt_obj  csrc[__fw_rt_obj];      // connect: sink side -> source side
     static bit          bound;                  // resolve() has run
+    // add_listener() calls made in a phase method, in call order: the
+    // netlist's "listeners" (netlist.md).
+    static __fw_rt_obj  lsink[$], lscope[$], lobj[$];
+    static int          lorder[$];
+    static int          lcount[__fw_rt_obj];    // per sink: calls recorded
 
     static function void source(__fw_rt_obj o);
         if (o != null) isrc[o] = 1;
@@ -631,15 +432,15 @@ class __fw_rt_cfg;
         cmap[o] = c;
     endfunction
 
-    static function void publisher(fw_object h, string name, fw_object parent, string raw);
-        __fw_rt_obj o = __fw_rt::new_obj(name, parent, __FW_K_CFGP, raw, __FW_D_NONE, 0);
+    static function void publisher(fw_object h, string name, fw_object parent, __fw_rt_name tname);
+        __fw_rt_obj o = __fw_rt::new_obj(name, parent, __FW_K_CFGP, tname, __FW_D_NONE, 0);
         __fw_rt::attach(h, o);
         source(o);
     endfunction
 
-    static function void consumer(fw_object h, string name, fw_object parent, string raw,
+    static function void consumer(fw_object h, string name, fw_object parent, __fw_rt_name tname,
                                   __fw_rt_cfg_c c);
-        __fw_rt_obj o = __fw_rt::new_obj(name, parent, __FW_K_CFGC, raw, __FW_D_NONE, 0);
+        __fw_rt_obj o = __fw_rt::new_obj(name, parent, __FW_K_CFGC, tname, __FW_D_NONE, 0);
         __fw_rt::attach(h, o);
         sink(o, c);
     endfunction
@@ -717,6 +518,39 @@ class __fw_rt_cfg;
             c.push(s);
         end
         bound = 1;
+    endfunction
+
+    // Records sink s's add_listener() of l (null: not an fw object), made
+    // by the component whose phase method runs.
+    static function void listened(__fw_rt_obj s, __fw_rt_obj l);
+        if (__fw_rt::cur == null) return;
+        if (!lcount.exists(s)) lcount[s] = 0;
+        lsink.push_back(s);
+        lscope.push_back(__fw_rt::cur);
+        lobj.push_back(l);
+        lorder.push_back(lcount[s]);
+        lcount[s]++;
+    endfunction
+
+    // The netlist's "listeners", when there are any; sorted by sink, then
+    // the order on that sink.
+    static function void write(int fd);
+        string keys[$];
+        string js[string];
+        foreach (lsink[i]) begin
+            string k = {lsink[i].path, " ", $sformatf("%010d", lorder[i])};
+            js[k] = {"{\"sink\": ", __fw_rt_str::jstr(lsink[i].path),
+                     ", \"order\": ", $sformatf("%0d", lorder[i]),
+                     ", \"scope\": ", __fw_rt_str::jstr(lscope[i].path),
+                     ", \"listener\": ", lobj[i] != null ? __fw_rt_str::jstr(lobj[i].path) : "null",
+                     "}"};
+            keys.push_back(k);
+        end
+        if (keys.size() == 0) return;
+        keys.sort();
+        $fwrite(fd, ",\n  \"listeners\": [");
+        foreach (keys[i]) $fwrite(fd, "%s\n    %s", i ? "," : "", js[keys[i]]);
+        $fwrite(fd, "\n  ]");
     endfunction
 
     // A source's set(): push to the sinks it reaches.

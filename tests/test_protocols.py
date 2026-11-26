@@ -57,6 +57,8 @@ def test_cfg_ep_runtime(tmp_path):
     assert _run(tmp_path, "cfg_ep_runtime") == [
         "R bind 0 9600 1",              # bind pushes through connect_up; the listener runs once
         "R set 19200 2 19200",          # set() after bind is pushed; the listener runs again
+        "R late 3",                     # a listener added at run time is not attached
+        "D FW-E-CONN-PHASE top.w.x.e",  # ... and is an error
     ]
 
 
@@ -93,6 +95,20 @@ def test_rv_b2b(tmp_path):
 
 @pytest.mark.skipif(_spec() is None or shutil.which("verilator") is None,
                     reason="needs fw-hdl-spec and verilator")
+def test_rv_ep(tmp_path):
+    # The put and get endpoints back to back, with random gaps on both
+    # sides (sync-task-domains.md X4): C3, C7 and the drop after a
+    # handshake, per call. Each mutant (comb keeps the signal up) must fail.
+    assert _run(tmp_path, "rv_ep", std=True, args=["+fw_edges=300"]) == [
+        "R ok 40 beats, 7 back to back",
+    ]
+    for m in ("+mut_put", "+mut_get"):
+        out = _exec(tmp_path, "rv_ep", ["+fw_edges=300", m])
+        assert out and out[0].startswith("R fail ") and "(drop)" in out[0], (m, out)
+
+
+@pytest.mark.skipif(_spec() is None or shutil.which("verilator") is None,
+                    reason="needs fw-hdl-spec and verilator")
 def test_timed_channel(tmp_path):
     # A hand-built fw_timed_channel: 10 bit times per byte by the sender's
     # configuration; '!' is frame_err from the sinking mismatch rule.
@@ -119,4 +135,30 @@ def test_two_uart(tmp_path):
     assert _exec(tmp_path, "two_uart", ["+fw_edges=600", "+baud_b=5000000"]) == [
         "R b got 41!@1000 42!@2000 43!@3000",
         "R a got 61!@2000 62!@4000",
+    ]
+
+
+@pytest.mark.skipif(_spec() is None or shutil.which("verilator") is None,
+                    reason="needs fw-hdl-spec and verilator")
+def test_xing_runtime(tmp_path):
+    # fw_to_sync / fw_from_sync in an echo core (processes.md, "Task-sync
+    # crossings"): a put is on the pins for the next edge and returns at the
+    # edge step() takes it; a waiting get raises w and returns at the edge
+    # step() gives.
+    assert _run(tmp_path, "xing_runtime", args=["+fw_edges=12"]) == [
+        "R ev put1@0 ret@1 get101@2 put2@2 ret@3 get102@4"
+        " put3@6 ret@7 get103@8 put4@8 ret@9 get104@10",
+        "R pins 1-1 0w0 1-2 0w0 0-0 0-0 1-3 0w0 1-4 0w0 0-0 0-0",
+    ]
+    # Misuses, each reported once; the run is unchanged.
+    out = _exec(tmp_path, "xing_runtime", ["+fw_edges=12", "+bad"])
+    assert out[:2] == [
+        "R ev put1@0 ret@1 get101@2 put2@2 ret@3 get102@4"
+        " put3@6 ret@7 get103@8 put4@8 ret@9 get104@10",
+        "R pins 1-1 0w0 1-2 0w0 0-0 0-0 1-3 0w0 1-4 0w0 0-0 0-0",
+    ]
+    assert sorted(out[2:]) == [
+        "D FW-E-XING-COMB top.c.req",       # take in comb
+        "D FW-E-XING-SIDE top.c.req",       # valid from task code
+        "D FW-E-XING-SIDE top.c.req",       # valid from another component's step
     ]

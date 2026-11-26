@@ -3,8 +3,8 @@
 // RTL flop; an RTL counter flop is read by a class step; a class comb reads
 // the counter. Beside them runs the same design in RTL (m*); at each posedge
 // and negedge the RTL checks that the class side shows the same values:
-// register writes change in the posedge's time step, after its NBA region,
-// so the edges number as in all-RTL.
+// class output pins change with <= in the posedge's time step, as RTL flop
+// outputs do, so the edges number as in all-RTL.
 `include "fw_hdl_macros.svh"
 
 package pin_bridge_clock_pkg;
