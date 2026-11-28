@@ -3,22 +3,28 @@
 // items in a typed queue on its record (__fw_rt_obj.xq).
 //
 // - A process-side change (put, get, a get starting to wait) changes the
-//   queue at once and settles the comb blocks, as a task write of a signal
-//   does (C3).
+//   queue at once and settles the comb blocks (X3).
 // - A sync-side change (take, give) from a step block is staged and applied
 //   in the edge's update, after the register writes. So step blocks see
 //   the queue as it was before the edge, and comb blocks see the change in
 //   the settle that follows.
 // - A blocked process-side call waits for edge_ev. Every sync-side change
-//   is made in an edge, so it resumes after that edge's release (C4, C7).
-//
-// Not yet: R7 (emptying while the owner's reset is asserted).
+//   is made in an edge, so it resumes after that edge's release (X5; T2,
+//   T3).
+// - X8: at each edge where the owner's reset is asserted, the kernel
+//   (__fw_rt_kern::rst_apply) empties the crossing with reset(); a call
+//   blocked on it from the owner's reset domain was killed with its thread
+//   just before. X9: a process-side call while the owner's reset is
+//   asserted, or one blocked when reset() empties the crossing, is
+//   FW-E-XING-RESET and returns at once (__fw_rt_kern::xing_reset).
 
 virtual class __fw_rt_xq;
     __fw_rt_obj o;          // the crossing's record
     int         depth;
     bit         queued;     // on __fw_rt_xing::staged for this edge
+    int         rgen;       // times reset() emptied it: a blocked call checks it
     pure virtual function void apply();     // the staged sync-side changes
+    pure virtual function void reset();     // X8: empties it
 
     function void stage();
         if (queued) return;
@@ -33,7 +39,32 @@ class __fw_rt_xq_t #(type T = int) extends __fw_rt_xq;
     int ntake;      //   and taken: a depth-1 put waits for its own
     int st;         //   takes staged this edge
     T   gv[$];      // fw_from_sync: gives staged this edge
-    int nwait;      //   gets waiting
+    process wq[$];  //   the threads of the gets waiting (some may be killed)
+
+    virtual function void reset();
+        q.delete();
+        gv.delete();
+        st = 0;
+        ntake = nput;
+        wq.delete();
+        rgen++;
+    endfunction
+
+    // The gets waiting: their threads not killed (R2).
+    function int nwait();
+        int n = 0;
+        foreach (wq[i])
+            if (wq[i].status() != process::KILLED && wq[i].status() != process::FINISHED) n++;
+        return n;
+    endfunction
+
+    // A blocked call's FW-E-XING-RESET (X9) if reset() emptied the crossing
+    // since generation g; 1 if so.
+    function bit was_reset(int g, string op);
+        if (rgen == g) return 0;
+        __fw_rt_xing::diag("FW-E-XING-RESET", o, {op, " blocked when its owner's reset asserted"});
+        return 1;
+    endfunction
 
     virtual function void apply();
         repeat (st) void'(q.pop_front());
@@ -131,18 +162,24 @@ function fw_to_sync::this_t fw_to_sync::create(string name, fw_object parent, in
 endfunction
 task fw_to_sync::put(input T t);
     __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
-    int my;
-    if (x == null || !__fw_rt_xing::proc_ok(x.o, "put")) return;
-    while (x.q.size() >= x.depth) @(__fw_rt_kern::edge_ev);
+    int my, g;
+    if (x == null || !__fw_rt_xing::proc_ok(x.o, "put")
+        || __fw_rt_kern::xing_reset(x.o, "put")) return;
+    g = x.rgen;
+    while (x.q.size() >= x.depth && x.rgen == g) @(__fw_rt_kern::edge_ev);
+    if (x.was_reset(g, "put")) return;
     my = x.nput++;
     x.q.push_back(t);
     __fw_rt_xing::changed();
-    if (x.depth == 1)
-        while (x.ntake <= my) @(__fw_rt_kern::edge_ev);
+    if (x.depth == 1) begin
+        while (x.ntake <= my && x.rgen == g) @(__fw_rt_kern::edge_ev);
+        void'(x.was_reset(g, "put"));
+    end
 endtask
 function bit fw_to_sync::try_put(input T t);
     __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
-    if (x == null || !__fw_rt_xing::proc_ok(x.o, "try_put")) return 0;
+    if (x == null || !__fw_rt_xing::proc_ok(x.o, "try_put")
+        || __fw_rt_kern::xing_reset(x.o, "try_put")) return 0;
     if (x.q.size() >= x.depth) return 0;
     x.nput++;
     x.q.push_back(t);
@@ -179,19 +216,30 @@ function fw_from_sync::this_t fw_from_sync::create(string name, fw_object parent
 endfunction
 task fw_from_sync::get(output T t);
     __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
-    if (x == null || !__fw_rt_xing::proc_ok(x.o, "get")) return;
+    T d;
+    int g;
+    t = d;
+    if (x == null || !__fw_rt_xing::proc_ok(x.o, "get")
+        || __fw_rt_kern::xing_reset(x.o, "get")) return;
     if (x.q.size() == 0) begin
-        x.nwait++;
+        process me = process::self();
+        g = x.rgen;
+        x.wq.push_back(me);
         __fw_rt_xing::changed();
-        while (x.q.size() == 0) @(__fw_rt_kern::edge_ev);
-        x.nwait--;
+        while (x.q.size() == 0 && x.rgen == g) @(__fw_rt_kern::edge_ev);
+        if (x.was_reset(g, "get")) return;
+        foreach (x.wq[i]) if (x.wq[i] == me) begin
+            x.wq.delete(i);
+            break;
+        end
     end
     t = x.q.pop_front();
     __fw_rt_xing::changed();
 endtask
 function bit fw_from_sync::try_get(output T t);
     __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
-    if (x == null || !__fw_rt_xing::proc_ok(x.o, "try_get")) return 0;
+    if (x == null || !__fw_rt_xing::proc_ok(x.o, "try_get")
+        || __fw_rt_kern::xing_reset(x.o, "try_get")) return 0;
     if (x.q.size() == 0) return 0;
     t = x.q.pop_front();
     __fw_rt_xing::changed();
@@ -205,7 +253,7 @@ endfunction
 function bit fw_from_sync::waiting();
     __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
     if (x == null || !__fw_rt_xing::sync_ok(x.o, 0, "waiting")) return 0;
-    return x.nwait > x.q.size();
+    return x.nwait() > x.q.size();
 endfunction
 function bit fw_from_sync::give(input T t);
     __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);

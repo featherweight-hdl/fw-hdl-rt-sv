@@ -89,7 +89,7 @@ endtask
 function bit fw_domain::in_reset(fw_object obj);
     fw_domain_kind_type k = fw_domain_kind_type_of #(K)::get();
     if (!__fw_rt_kern::kind_ok(obj, k, fw_reset_kind::get_type(), "in_reset")) return 0;
-    return __fw_rt_kern::asserted(__fw_rt_kern::dom_op(obj, k, "in_reset"));
+    return __fw_rt_kern::asserted(__fw_rt_kern::dom_op(obj, k, "in_reset"), 1);
 endfunction
 task fw_domain::wait_reset_done(fw_object obj);
     fw_domain_kind_type k = fw_domain_kind_type_of #(K)::get();

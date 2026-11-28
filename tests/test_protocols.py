@@ -97,7 +97,7 @@ def test_rv_b2b(tmp_path):
                     reason="needs fw-hdl-spec and verilator")
 def test_rv_ep(tmp_path):
     # The put and get endpoints back to back, with random gaps on both
-    # sides (sync-task-domains.md X4): C3, C7 and the drop after a
+    # sides (sync-task-domains.md X4): X3, X5 and the drop after a
     # handshake, per call. Each mutant (comb keeps the signal up) must fail.
     assert _run(tmp_path, "rv_ep", std=True, args=["+fw_edges=300"]) == [
         "R ok 40 beats, 7 back to back",

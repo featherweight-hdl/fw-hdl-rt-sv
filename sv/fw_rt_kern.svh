@@ -7,14 +7,19 @@
 // (or reset_state() while a block's reset is asserted), reading the values
 // from before the edge; update their register writes; settle the comb
 // blocks; release (count the edge), then resume the run() tasks waiting on
-// it: each run() is forked at the start of run() and waits on edge_ev,
-// raised after each group.
+// it: each run() waits on edge_ev, raised after each group.
 //
-// Task code runs after a release or between edges (Crossings): its writes
-// take effect at once and settle (C3); at an edge, its reads return the
-// value from before the edge (C2). A task write is sampled by its domain's
-// next edge, dedges + 1; writer learning (fw_rt_proc.svh) counts them (C5). A fw_time::delay that ends at the time
-// of a generated edge resumes after that edge's group (C4).
+// run() follows its component's reset (processes.md, Reset: R1-R3): a
+// manager thread per run() (manage) starts it when the reset is deasserted
+// and again at each edge that reads it deasserted after one that read it
+// asserted; the edge that reads it asserted kills it, with every thread it
+// forked, in the edge's update (rst_apply), and empties the crossings of
+// owners in reset (X8). With no reset domain, run() starts at once.
+//
+// Task code runs after a release or between edges (processes.md, "Task
+// code", T1); it neither reads nor writes signals (FW-E-TASK-SIGNAL,
+// fw_rt_proc.svh). A fw_time::delay that ends at the time of a generated
+// edge resumes after that edge's group (T2).
 //
 // Settle runs every comb block in every settle (not only the ones that read
 // the domain's signals): the result is the same, at some cost.
@@ -137,14 +142,16 @@ class __fw_rt_kern;
     endfunction
 
     // 1 while reset domain r is asserted: its driver's value against the
-    // driver's polarity; a derived reset follows its source.
-    static function bit asserted(__fw_rt_obj r);
+    // driver's polarity; a derived reset follows its source. tc: as task
+    // code reads it, from any thread (processes.md, Reset): at an edge, the
+    // value the edge's blocks read; otherwise only a run() task reads that.
+    static function bit asserted(__fw_rt_obj r, bit tc = 0);
         __fw_rt_net n;
         if (r == null) return 0;
-        if (r.dsig == null) return r.dfrom.size() != 0 && asserted(r.dfrom[0]);
+        if (r.dsig == null) return r.dfrom.size() != 0 && asserted(r.dfrom[0], tc);
         n = r.dsig.net;
         if (n == null || n.val == null) return r.dlow;  // the type default, 0
-        if (at_edge(r.dsig.h, n.val)) return (n.val.ival_pre() == "0") == r.dlow;
+        if (at_edge(r.dsig.h, n.val, tc)) return (n.val.ival_pre() == "0") == r.dlow;
         return (n.val.ival() == "0") == r.dlow;
     endfunction
 
@@ -152,23 +159,21 @@ class __fw_rt_kern;
     static realtime rel_t[__fw_rt_obj];
     static int      rel_g[__fw_rt_obj];
 
-    // 1 if task code reading h's cell c is at an edge of h's clock domain
-    // that changed c (C2): it reads c's value from before the edge. Block
+    // 1 if a run() (tc: any task code) reading h's cell c (asserted, for
+    // wait_reset) is at an edge of h's clock domain that changed c (T1): it
+    // reads c's value from before the edge, as the edge's blocks did. Block
     // code reads the current value.
-    static function bit at_edge(fw_object h, __fw_rt_cell c);
+    static function bit at_edge(fw_object h, __fw_rt_cell c, bit tc = 0);
         __fw_rt_proc rp;
         __fw_rt_obj o, d;
         if (c.pg == 0 || __fw_rt_procs::cur != null) return 0;
-        rp = __fw_rt_procs::running();
-        if (rp == null || rp.kind != __FW_PK_RUN) return 0;
+        if (!tc) begin
+            rp = __fw_rt_procs::running();
+            if (rp == null || rp.kind != __FW_PK_RUN) return 0;
+        end
         o = __fw_rt::impl(h);
         d = o == null ? null : __fw_rt_procs::sig_clock(o);
         return d != null && rel_t.exists(d) && rel_t[d] == $realtime && c.pg >= rel_g[d];
-    endfunction
-
-    // A run() write (C3): visible at once, then settle.
-    static function void write_now(__fw_rt_cell c);
-        if (c.commit() && !stop) settle();
     endfunction
 
     static function __fw_rt_obj reset_of(__fw_rt_obj o);
@@ -280,6 +285,8 @@ class __fw_rt_kern;
                 nedges++;
                 if (tnames.size() != 0) sample();
             end
+        // R1-R3, X8: each reset as this edge's blocks read it
+        rst_sample();
         // evaluate: every block reads the values from before the edge
         foreach (g[j])
             foreach (__fw_rt_procs::procs[i]) begin
@@ -293,6 +300,7 @@ class __fw_rt_kern;
         // update, settle
         foreach (g[j]) void'(__fw_rt_procs::commit(g[j]));
         __fw_rt_xing::apply();
+        rst_apply();
         void'(__fw_rt_val::update());
         settle();
         // release
@@ -315,18 +323,13 @@ class __fw_rt_kern;
     endfunction
 
     // The domain of kind k a domain operation's obj resolves to; null after
-    // FW-E-DOM-OBJ (obj not of the calling run()'s component) or
-    // FW-E-DOM-NONE, each on obj.
+    // FW-E-DOM-NONE on obj. obj is `this` of the calling code, which the
+    // thread can't tell (a target's API task runs on its caller's thread):
+    // FW-E-DOM-OBJ is a static rule, not checked here.
     static function __fw_rt_obj dom_op(fw_object obj, fw_domain_kind_type k, string op);
         __fw_rt_obj o = __fw_rt::impl(obj);
-        __fw_rt_proc rp = __fw_rt_procs::running();
-        __fw_rt_obj c, d;
+        __fw_rt_obj d;
         if (o == null) return null;
-        c = o.kind == __FW_K_COMPONENT ? o : o.scope();
-        if (rp != null && c != rp.comp) begin
-            __fw_rt::diag("FW-E-DOM-OBJ", o.path, {op, " on an object of another component"});
-            return null;
-        end
         d = __fw_rt_dom::get(o, k.name(), "", 0);
         if (d == null) __fw_rt::diag("FW-E-DOM-NONE", o.path, {op, ": no ", k.name(), " domain"});
         return d;
@@ -349,8 +352,8 @@ class __fw_rt_kern;
     // (a guess: the reset's own clock would do), with the value the edge's
     // blocks read (asserted, at_edge).
     static task wait_reset(__fw_rt_obj r, bit want);
-        if (!want && !asserted(r)) return;
-        do @(edge_ev); while (asserted(r) != want);
+        if (!want && !asserted(r, 1)) return;
+        do @(edge_ev); while (asserted(r, 1) != want);
     endtask
 
     static function bit has_reset_state(__fw_rt_obj c);
@@ -360,7 +363,70 @@ class __fw_rt_kern;
         return 0;
     endfunction
 
-    // Forks the run() tasks, once: from run() or from the first clock bridge.
+    // ---- run() follows its reset (processes.md, Reset: R1-R3; X8) ----
+
+    static __fw_rt_obj xings[$];    // the crossings
+    static __fw_rt_obj xrst[$];     //   and their owners' reset domains
+    static bit         xdone;
+    static bit         xra[$];      // xrst asserted at this edge
+
+    // At an edge, before its blocks run: each run()'s and each crossing
+    // owner's reset as the edge's blocks read it.
+    static function void rst_sample();
+        if (!xdone) begin
+            xdone = 1;
+            foreach (__fw_rt::objs[i])
+                if (__fw_rt::objs[i].kind == __FW_K_XING && __fw_rt::objs[i].xq != null) begin
+                    xings.push_back(__fw_rt::objs[i]);
+                    xrst.push_back(reset_of(__fw_rt::objs[i].parent));
+                end
+        end
+        foreach (__fw_rt_procs::procs[i])
+            if (__fw_rt_procs::procs[i].kind == __FW_PK_RUN && __fw_rt_procs::procs[i].rst != null)
+                __fw_rt_procs::procs[i].rsa = asserted(__fw_rt_procs::procs[i].rst);
+        xra.delete();
+        foreach (xrst[i]) xra.push_back(asserted(xrst[i]));
+    endfunction
+
+    // In the edge's update, before the settle: kills each run() (and the
+    // threads it forked: kill() takes a process's subprocesses) whose reset
+    // is asserted at this edge (R2), then empties the crossings of owners in
+    // reset (X8). Nothing the edge releases has resumed yet.
+    static function void rst_apply();
+        foreach (__fw_rt_procs::procs[i]) begin
+            __fw_rt_proc p = __fw_rt_procs::procs[i];
+            if (p.kind != __FW_PK_RUN || !p.rsa || p.ph == null) continue;
+            if (p.ph.status() != process::FINISHED && p.ph.status() != process::KILLED)
+                p.ph.kill();
+            p.ph = null;
+        end
+        foreach (xings[i]) if (xra[i]) xings[i].xq.reset();
+    endfunction
+
+    // One run(): with no reset domain, from now; otherwise started at each
+    // edge with the reset deasserted after one with it asserted (or now if
+    // it is deasserted now), and killed by rst_apply() (R1-R3).
+    static task manage(__fw_rt_proc p);
+        p.rst = reset_of(p.comp);
+        if (p.rst == null) begin
+            p.ph = process::self();
+            p.rb.run();
+            return;
+        end
+        p.rsa = asserted(p.rst);
+        forever begin
+            while (p.rsa) @(edge_ev);
+            fork
+                begin
+                    p.ph = process::self();
+                    p.rb.run();
+                end
+            join_none
+            do @(edge_ev); while (!p.rsa);
+        end
+    endtask
+
+    // Starts the run() tasks, once: from run() or from the first clock bridge.
     static bit runs_started;
     static task start_runs();
         if (runs_started || stop) return;
@@ -369,13 +435,19 @@ class __fw_rt_kern;
             if (__fw_rt_procs::procs[i].kind == __FW_PK_RUN) begin
                 automatic __fw_rt_proc p = __fw_rt_procs::procs[i];
                 fork
-                    begin
-                        p.ph = process::self();
-                        p.rb.run();
-                    end
+                    manage(p);
                 join_none
             end
     endtask
+
+    // X9: 1 (and FW-E-XING-RESET on crossing o) if o's owner's reset is
+    // asserted, as task code reads it. A thread of the owner's reset domain
+    // is killed at the edge it asserts, so the caller is of another.
+    static function bit xing_reset(__fw_rt_obj o, string op);
+        if (!asserted(reset_of(o.parent), 1)) return 0;
+        __fw_rt_xing::diag("FW-E-XING-RESET", o, {op, " while its owner's reset is asserted"});
+        return 1;
+    endfunction
 
     // The next generated group of each period root: its time in ticks.
     static longint pnxt[__fw_rt_obj];
@@ -391,7 +463,7 @@ class __fw_rt_kern;
         return n;
     endfunction
 
-    // C4: a delay that ends at a generated edge's time waits for its group.
+    // T2: a delay that ends at a generated edge's time waits for its group.
     static task gen_edges();
         bit due;
         do begin

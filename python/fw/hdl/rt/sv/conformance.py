@@ -90,8 +90,7 @@ def gen_acc(d, meta, spec_dir, wd):
 # with protocol-kit-plan.md K2, "processes" with layer2-plan.md P2.3.
 FEATURES = {"domains", "protocols", "processes"}
 
-# Process scenarios that need run() or fw_time, which arrive with
-# layer2-plan.md P2.4; skipped until then.
+# Scenarios that need a check still to come; skipped until then.
 PENDING = {}
 
 

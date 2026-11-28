@@ -55,13 +55,14 @@ endfunction
 function fw_signal::T fw_signal::read();
     __fw_rt_cell_t #(T) c = __fw_rt_cell_t #(T)::of(this);
     T __r;
-    if (c != null) __r = __fw_rt_kern::at_edge(this, c) ? c.pre : c.cur;
-    return __r;
+    if (c == null) return __r;
+    void'(__fw_rt_procs::task_signal(this, 0));    // reported; the value stands
+    return c.cur;
 endfunction
 function void fw_signal::write(T v);
     __fw_rt_cell_t #(T) c = __fw_rt_cell_t #(T)::of(this);
-    if (c == null || !__fw_rt_val::may_write(this)) return;
-    if (!__fw_rt_procs::wrote(this, c, v === c.xbase)) return;
+    if (c == null || __fw_rt_procs::task_signal(this, 1)) return;
+    if (!__fw_rt_val::may_write(this) || !__fw_rt_procs::wrote(this)) return;
     c.nxt = v;
     __fw_rt_procs::request(this, c);
 endfunction
@@ -169,5 +170,5 @@ function time fw_time::now();
 endfunction
 task fw_time::delay(time d);
     #d;
-    __fw_rt_kern::gen_edges();     // C4: generated edges at this time first
+    __fw_rt_kern::gen_edges();     // T2: generated edges at this time first
 endtask

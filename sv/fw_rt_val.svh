@@ -3,8 +3,8 @@
 // reads or writes it; every member's __fw_rt_obj points to the net. A write
 // stores a pending value (request-update); the kernel makes pending values
 // visible with __fw_rt_val::update() at its update points. A cell keeps its
-// value from before its first change in each edge group (C2: task code at
-// an edge reads it).
+// value from before its first change in each edge group: a domain
+// operation's wait at an edge (wait_reset, T1) reads a reset from there.
 
 typedef class __fw_rt_proc;
 
@@ -17,14 +17,12 @@ virtual class __fw_rt_cell;
     pure virtual function void drop();      // forgets the pending write
     pure virtual function string ival();    // the visible value, decimal
     pure virtual function string ival_pre(); // pre, decimal
-    pure virtual function void mark_base();  // xbase = cur (C5)
 endclass
 
 class __fw_rt_cell_t #(type T = int) extends __fw_rt_cell;
     T cur;
     T nxt;
     T pre;          // the value before the first change since group pg began
-    T xbase;        // cur before the first task write for the next edge (C5)
 
     virtual function bit commit();
         bit ch = (cur !== nxt);
@@ -40,10 +38,6 @@ class __fw_rt_cell_t #(type T = int) extends __fw_rt_cell;
     virtual function void drop();
         nxt = cur;
         pend = 0;
-    endfunction
-
-    virtual function void mark_base();
-        xbase = cur;
     endfunction
 
     virtual function string ival();
@@ -85,12 +79,7 @@ class __fw_rt_net;
     string        tie;          // 'h<hex>, as fw_signal::tie records it
     __fw_rt_cell  val;
     __fw_rt_proc  writer;       // the first block that wrote it (processes.md)
-    __fw_rt_proc  task_wr;      // the run() that wrote it (Crossings, C5)
     bit           multi;        // FW-E-WRITE-MULTI reported
-    int           tsamp;        // the edge that samples the last task write (C5)
-    process       tproc;        // the thread of the last task write, and
-    realtime      ttime;        // its time: a write by it then may undo it (C5)
-    bit           twice;        // FW-E-XING-DRIVE-TWICE reported
 endclass
 
 class __fw_rt_val;

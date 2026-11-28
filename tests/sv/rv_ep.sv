@@ -4,8 +4,8 @@
 // 0-3 edges, so calls come at once after a return (back to back) and after
 // idle cycles. A step-only checker logs valid, ready and data at each edge
 // (what the step blocks read), and the end checks each call against it:
-//   C3  a call's drive is read from the edge after the call
-//   C7  the call returns at its handshake edge, and not before
+//   X3  a call's drive is read from the edge after the call
+//   X5  the call returns at its handshake edge, and not before (T3)
 //   drop  after the handshake, valid (ready) is down unless a call at that
 //       edge raises it again; no beat is repeated or lost
 // +mut_put (+mut_get) swaps in an endpoint whose comb() keeps the signal up
@@ -161,11 +161,11 @@ package rv_ep_pkg;
             for (int e = c.c + 1; e <= c.r; e++) begin
                 bit lv = is_put ? k.v[e - 1] : k.rd[e - 1];
                 bit hs = k.v[e - 1] && k.rd[e - 1];
-                if (!lv) return $sformatf("%s %0d: not driven at edge %0d (C3)", side, i + 1, e);
+                if (!lv) return $sformatf("%s %0d: not driven at edge %0d (X3)", side, i + 1, e);
                 if (is_put && k.d[e - 1] != c.d)
                     return $sformatf("%s %0d: data %0d at edge %0d", side, i + 1, k.d[e - 1], e);
                 if (hs != (e == c.r))
-                    return $sformatf("%s %0d: handshake %0d at edge %0d, returned at %0d (C7)",
+                    return $sformatf("%s %0d: handshake %0d at edge %0d, returned at %0d (X5)",
                                      side, i + 1, hs, e, c.r);
             end
             // The edge after the handshake: down, unless the next call was
