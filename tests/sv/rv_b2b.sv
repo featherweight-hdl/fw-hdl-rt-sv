@@ -63,16 +63,16 @@ package rv_b2b_pkg;
         endtask
     endclass
 
-    class mon_c extends fw_rv_monitor #(byte_t);
-        `fw_component_utils(mon_c)
+    // The monitor's listener.
+    class mon_c extends fw_rv_mon_listener #(byte_t);
         string log[$];          // the listener: pre/post calls in order
         string txns[$];         // the recorder: one entry per transfer
         int start;
-        virtual function void pre(byte_t d);
+        virtual function void put_pre(input byte_t d);
             log.push_back($sformatf("pre %0d", d));
             start = cyc();
         endfunction
-        virtual function void post(byte_t d);
+        virtual function void put_post(input byte_t d);
             log.push_back($sformatf("post %0d", d));
             txns.push_back($sformatf("%0d@%0d-%0d", d, start, cyc()));
         endfunction
@@ -85,7 +85,8 @@ package rv_b2b_pkg;
         fw_rv_initiator #(byte_t)   xi;
         fw_rv_target #(byte_t)      xt;
         sink_c                      k;
-        mon_c                       m;
+        fw_rv_monitor #(byte_t) m;
+        mon_c ml;
         virtual function void build();
             clk = fw_clock_domain::create("clk", this, fw_clock_kind::root(10ns));
             fw_clock_domain::set(this, clk);
@@ -93,13 +94,15 @@ package rv_b2b_pkg;
             xi = fw_rv_initiator #(byte_t)::create("xi", this);
             xt = fw_rv_target #(byte_t)::create("xt", this);
             k  = sink_c::create("k", this);
-            m  = mon_c::create("m", this);
+            m  = fw_rv_monitor #(byte_t)::create("m", this);
         endfunction
         virtual function void connect();
             s.p.connect(xi.t);
             xi.pins.connect(xt.pins);
             xt.p.connect(k.e);
             m.pins.connect(xi.pins);
+            ml = new;
+            m.add_listener(ml);
         endfunction
     endclass
 endpackage
@@ -121,10 +124,10 @@ module rv_b2b;
         foreach (t.k.got[i]) s = {s, $sformatf(" %0d@%0d", t.k.got[i], t.k.at[i])};
         $display("R sink%s", s);
         s = "";
-        foreach (t.m.log[i]) s = {s, " ", t.m.log[i]};
+        foreach (t.ml.log[i]) s = {s, " ", t.ml.log[i]};
         $display("R log%s", s);
         s = "";
-        foreach (t.m.txns[i]) s = {s, " ", t.m.txns[i]};
+        foreach (t.ml.txns[i]) s = {s, " ", t.ml.txns[i]};
         $display("R txns%s", s);
         foreach (__fw_rt::diags[i]) $display("D %s %s", __fw_rt::diags[i].id, __fw_rt::diags[i].path);
         $finish;

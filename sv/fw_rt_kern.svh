@@ -6,8 +6,9 @@
 // edge falls there. For the group: evaluate every step block of its domains
 // (or reset_state() while a block's reset is asserted), reading the values
 // from before the edge; update their register writes; settle the comb
-// blocks; release (count the edge), then resume the run() tasks waiting on
-// it: each run() waits on edge_ev, raised after each group.
+// blocks; release (count the edge, deliver the notify crossings' items),
+// then resume the run() tasks waiting on it: each run() waits on edge_ev,
+// raised after each group.
 //
 // run() follows its component's reset (processes.md, Reset: R1-R3): a
 // manager thread per run() (manage) starts it when the reset is deasserted
@@ -309,6 +310,7 @@ class __fw_rt_kern;
             rel_t[g[j]] = $realtime;
             rel_g[g[j]] = __fw_rt_val::gen;
         end
+        __fw_rt_xing::deliver();    // N2: after the count, before task code
         ->edge_ev;
     endfunction
 

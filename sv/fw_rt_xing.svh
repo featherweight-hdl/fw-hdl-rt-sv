@@ -1,6 +1,7 @@
 // fw_rt_xing.svh: task-sync crossings, fw_to_sync and fw_from_sync
-// (semantics/processes.md, "Task-sync crossings"). Each crossing keeps its
-// items in a typed queue on its record (__fw_rt_obj.xq).
+// (semantics/processes.md, "Task-sync crossings"), and notify crossings,
+// fw_sync_notify ("Notify crossings"). Each crossing keeps its items in a
+// typed queue on its record (__fw_rt_obj.xq).
 //
 // - A process-side change (put, get, a get starting to wait) changes the
 //   queue at once and settles the comb blocks (X3).
@@ -17,6 +18,11 @@
 //   just before. X9: a process-side call while the owner's reset is
 //   asserted, or one blocked when reset() empties the crossing, is
 //   FW-E-XING-RESET and returns at once (__fw_rt_kern::xing_reset).
+// - A notify crossing's give is staged like a fw_from_sync's and applied
+//   in the update; X8's reset() drops it (N6). The kernel delivers the
+//   applied items in the edge's release, after the domains count the edge
+//   and before edge_ev resumes task code (N2): crossing by crossing in
+//   creation order, each to its subscribers in subscription order (N3).
 
 virtual class __fw_rt_xq;
     __fw_rt_obj o;          // the crossing's record
@@ -25,6 +31,8 @@ virtual class __fw_rt_xq;
     int         rgen;       // times reset() emptied it: a blocked call checks it
     pure virtual function void apply();     // the staged sync-side changes
     pure virtual function void reset();     // X8: empties it
+    virtual function void deliver();        // a notify crossing's item (N2)
+    endfunction
 
     function void stage();
         if (queued) return;
@@ -94,8 +102,60 @@ class __fw_rt_xq_t #(type T = int) extends __fw_rt_xq;
     endfunction
 endclass
 
+// A notify crossing's state.
+class __fw_rt_xn_t #(type T = int) extends __fw_rt_xq;
+    T   gv[$];                  // given this edge (one, N8)
+    bit has;                    // an item to deliver in this edge's release
+    T   d;                      //   and the item
+    fw_notify_if #(T) subs[$];
+
+    virtual function void apply();
+        if (gv.size() != 0) begin
+            has = 1;
+            d = gv[0];
+        end
+        gv.delete();
+    endfunction
+
+    virtual function void reset();      // N6
+        gv.delete();
+        has = 0;
+        rgen++;
+    endfunction
+
+    // Calls each subscriber's notify with the item; a subscription change
+    // made by one takes effect from the next item (N7).
+    virtual function void deliver();
+        fw_notify_if #(T) s[$];
+        if (!has) return;
+        has = 0;
+        s = subs;
+        foreach (s[i]) s[i].notify(d);
+    endfunction
+
+    static function __fw_rt_xn_t #(T) of(fw_object h);
+        __fw_rt_obj o = __fw_rt::impl(h);
+        __fw_rt_xn_t #(T) x;
+        if (o == null || o.xq == null) return null;
+        void'($cast(x, o.xq));
+        return x;
+    endfunction
+
+    static function void make(fw_object h, string name, fw_object parent);
+        __fw_rt_xn_t #(T) x = new;
+        __fw_rt_obj o = __fw_rt::new_obj(name, parent, __FW_K_XING,
+            __fw_rt_name_of #(T)::make($typename(T)), __FW_D_NONE, $bits(T));
+        __fw_rt::attach(h, o);
+        x.o = o;
+        x.depth = 1;
+        o.xq = x;
+        __fw_rt_xing::notifs.push_back(x);
+    endfunction
+endclass
+
 class __fw_rt_xing;
     static __fw_rt_xq staged[$];
+    static __fw_rt_xq notifs[$];        // the notify crossings, in creation order
     static bit        seen[string];     // each misuse (id, path, message) once
 
     static function void diag(string id, __fw_rt_obj o, string msg);
@@ -112,6 +172,11 @@ class __fw_rt_xing;
             staged[i].queued = 0;
         end
         staged.delete();
+    endfunction
+
+    // An edge's release: delivers the notify crossings' items (N2, N3).
+    static function void deliver();
+        foreach (notifs[i]) notifs[i].deliver();
     endfunction
 
     // 1 if the running code may use o's sync side: the sync code of o's
@@ -262,4 +327,34 @@ function bit fw_from_sync::give(input T t);
     x.gv.push_back(t);
     x.stage();
     return 1;
+endfunction
+
+// ---- fw_sync_notify ----
+function fw_sync_notify::this_t fw_sync_notify::create(string name, fw_object parent);
+    this_t h = new();
+    __fw_rt_xn_t #(T)::make(h, name, parent);
+    return h;
+endfunction
+function void fw_sync_notify::give(input T t);
+    __fw_rt_xn_t #(T) x = __fw_rt_xn_t #(T)::of(this);
+    if (x == null || !__fw_rt_xing::sync_ok(x.o, 1, "give")) return;
+    if (x.gv.size() != 0) begin
+        __fw_rt_xing::diag("FW-E-NOTIFY-MULTI", x.o, "a second give at one edge; dropped");
+        return;
+    end
+    x.gv.push_back(t);
+    x.stage();
+endfunction
+function void fw_sync_notify::subscribe(input fw_notify_if #(T) s);
+    __fw_rt_xn_t #(T) x = __fw_rt_xn_t #(T)::of(this);
+    if (x == null || s == null || !__fw_rt_xing::proc_ok(x.o, "subscribe")) return;
+    x.subs.push_back(s);
+endfunction
+function void fw_sync_notify::unsubscribe(input fw_notify_if #(T) s);
+    __fw_rt_xn_t #(T) x = __fw_rt_xn_t #(T)::of(this);
+    if (x == null || !__fw_rt_xing::proc_ok(x.o, "unsubscribe")) return;
+    foreach (x.subs[i]) if (x.subs[i] == s) begin
+        x.subs.delete(i);
+        return;
+    end
 endfunction
