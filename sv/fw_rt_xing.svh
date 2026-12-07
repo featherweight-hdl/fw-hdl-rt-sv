@@ -48,6 +48,7 @@ class __fw_rt_xq_t #(type T = int) extends __fw_rt_xq;
     int st;         //   takes staged this edge
     T   gv[$];      // fw_from_sync: gives staged this edge
     process wq[$];  //   the threads of the gets waiting (some may be killed)
+    bit busy;       // fw_from_sync_held: a window is open (get to done)
 
     virtual function void reset();
         q.delete();
@@ -55,6 +56,7 @@ class __fw_rt_xq_t #(type T = int) extends __fw_rt_xq;
         st = 0;
         ntake = nput;
         wq.delete();
+        busy = 0;
         rgen++;
     endfunction
 
@@ -321,6 +323,73 @@ function bit fw_from_sync::waiting();
     return x.nwait() > x.q.size();
 endfunction
 function bit fw_from_sync::give(input T t);
+    __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
+    if (x == null || !__fw_rt_xing::sync_ok(x.o, 1, "give")) return 0;
+    if (x.q.size() + x.gv.size() >= x.depth) return 0;
+    x.gv.push_back(t);
+    x.stage();
+    return 1;
+endfunction
+
+// ---- fw_from_sync_held ----
+// Simulated as a fw_from_sync whose get also opens the window (busy); the
+// item got is a copy, which equals the held value while the giver keeps
+// its contract.
+function fw_from_sync_held::this_t fw_from_sync_held::create(string name, fw_object parent, int depth = 1);
+    this_t h = new();
+    __fw_rt_xq_t #(T)::make(h, name, parent, depth);
+    return h;
+endfunction
+task fw_from_sync_held::get(output T t);
+    __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
+    T d;
+    int g;
+    t = d;
+    if (x == null || !__fw_rt_xing::proc_ok(x.o, "get")
+        || __fw_rt_kern::xing_reset(x.o, "get")) return;
+    if (x.busy) begin
+        x.busy = 0;
+        __fw_rt_xing::changed();
+    end
+    if (x.q.size() == 0) begin
+        process me = process::self();
+        g = x.rgen;
+        x.wq.push_back(me);
+        __fw_rt_xing::changed();
+        while (x.q.size() == 0 && x.rgen == g) @(__fw_rt_kern::edge_ev);
+        if (x.was_reset(g, "get")) return;
+        foreach (x.wq[i]) if (x.wq[i] == me) begin
+            x.wq.delete(i);
+            break;
+        end
+    end
+    t = x.q.pop_front();
+    x.busy = 1;
+    __fw_rt_xing::changed();
+endtask
+function void fw_from_sync_held::done();
+    __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
+    if (x == null || !__fw_rt_xing::proc_ok(x.o, "done")) return;
+    if (!x.busy) return;
+    x.busy = 0;
+    __fw_rt_xing::changed();
+endfunction
+function bit fw_from_sync_held::ready();
+    __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
+    if (x == null || !__fw_rt_xing::sync_ok(x.o, 0, "ready")) return 0;
+    return x.q.size() + x.gv.size() < x.depth;
+endfunction
+function bit fw_from_sync_held::waiting();
+    __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
+    if (x == null || !__fw_rt_xing::sync_ok(x.o, 0, "waiting")) return 0;
+    return x.nwait() > x.q.size();
+endfunction
+function bit fw_from_sync_held::busy();
+    __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
+    if (x == null || !__fw_rt_xing::sync_ok(x.o, 0, "busy")) return 0;
+    return x.busy;
+endfunction
+function bit fw_from_sync_held::give(input T t);
     __fw_rt_xq_t #(T) x = __fw_rt_xq_t #(T)::of(this);
     if (x == null || !__fw_rt_xing::sync_ok(x.o, 1, "give")) return 0;
     if (x.q.size() + x.gv.size() >= x.depth) return 0;
